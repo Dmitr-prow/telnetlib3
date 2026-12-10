@@ -5,8 +5,8 @@
 - Организационная подготовка: комплект из пяти рабочих Markdown-файлов создан.
 - Этап **00 — Среда и baseline** успешно завершен 2026-12-10; решение D00 согласовано пользователем.
 - Этап **01 — Архитектура** завершен и утвержден пользователем 2026-12-10. Подэтапы 01.1–01.9 завершены; документы перенесены в локальный репозиторий, финальные исправления 01.9.1 выполнены.
-- Архитектурный коммит разрешен пользователем. Архитектурных блокеров для этапа 02 нет; он не начат и ожидает отдельного разрешения.
-- Реализация `TelnetProxy` и `ProxyServer` не начата; публичный API не изменен.
+- Этап **02 — TelnetProxy** завершен и принят пользователем после внешнего ревью исходников и тестов. Подэтапы 02.5–02.9 объединены в одну функциональную итерацию.
+- `TelnetProxy` доступен из `telnetlib3.proxy`; публичный контракт D03 сохранен. К этапу 03 (`ProxyServer`) не переходили.
 - Источник требований: `SPECIFICATION.md`.
 - План: `ROADMAP.md`.
 - Согласованная архитектура и журнал решений: `ARCHITECTURE.md`.
@@ -20,6 +20,7 @@
 | Локальный путь | `D:\Telnet ProxyRelay\telnetlib3` |
 | Base commit | `07a3b3ea0ea35fe515c126fd6654abab7ece8efd` — MUD server resource exhaustion and MCCP2/3 compliance (#152), 2026-11-17 |
 | HEAD до архитектурного коммита | `07a3b3ea0ea35fe515c126fd6654abab7ece8efd` |
+| HEAD до коммита этапа 02 | `536ea81fe837d34ca2696e56eff59b706e0f4ae4` |
 | Рабочая ветка | `feature/telnet-proxy` |
 | ОС | Windows 10 Pro, `10.0.19045`; PowerShell |
 | Git | `2.56.1.windows.2` |
@@ -111,16 +112,42 @@ T01 обычные данные; T02 negotiation; T03 SB; T04 FF FF; T05 256 з�
 
 Black, flake8, Sphinx отсутствуют; tox -e black изменяет файлы. Hatchling найден в .tox\.pkg; обычная сборка не выполнялась. На 06/09 собрать `python -m hatchling build -t wheel,sdist -d <temporary-dir>` из .tox\.pkg, проверить архивы, установить wheel в чистое окружение вне checkout, проверить pip check, модульный и console-script --help и коды выхода. Установки только с разрешения. Проверить Python 3.9 и всю CI-матрицу; tox может пропускать отсутствующие интерпретаторы.
 
+## Этап 02 — TelnetProxy
+
+- `telnetlib3/proxy.py`: один клиент — один upstream, две независимые байтовые помпы, штатный backpressure, передача хвоста и FIN в обеих ролях. D04: общий бюджет 5 с, затем `abort()` и до 1 с на подтверждение; `TimeoutError` не означает `CLOSED`, позднее подтверждение допустимо. D07: только внутренние счетчики успешно поставленных на локальную запись байтов.
+- `telnetlib3/tests/test_proxy.py`: сохранены 57 принятых сценариев и добавлены 18. Реальные loopback-тесты покрывают двунаправленное байтовое равенство до EOF, IAC/MCCP, зеркальный backpressure со встречным обменом во время того же заблокированного drain и TCP reset. Управляемые сценарии покрывают FIN при блокировке, отмену, abort и поздние callbacks/транспорты.
+
+Фактические команды на Windows 10 / Python 3.14.6:
+
+```powershell
+& .\.tox\py314\Scripts\python.exe -B -m pytest -o 'addopts=' -p no:cacheprovider --strict-markers --timeout=15 -q telnetlib3/tests/test_proxy.py
+& .\.tox\py314\Scripts\python.exe -B -O -m pytest -o 'addopts=' -p no:cacheprovider --assert=rewrite --strict-markers --timeout=15 -q telnetlib3/tests/test_proxy.py
+& .\.tox\py314\Scripts\python.exe -B -m pytest --strict-markers --verbose --durations=10 "--junit-xml=$xml" "--cov-report=xml:$cov" telnetlib3/tests
+```
+
+Для `-O` задан `TELNETLIB3_EXPECT_OPTIMIZED=1` и внутри теста проверен `sys.flags.optimize`. Для полного набора использованы штатные параметры `tox.ini`, `TERM=xterm-256color`, восемь xdist workers; JUnit и coverage сохранены в `%LOCALAPPDATA%\Temp\opencode\telnet-stage02-junit.xml` и `telnet-stage02-coverage.xml`.
+
+| Проверка | Результат |
+|---|---|
+| Целевой набор, обычный режим | 75 passed, 0 failed, 0 skipped; код `0`. |
+| Целевой набор, `-O` | 75 passed, 0 failed, 0 skipped; код `0`. |
+| Полный набор с новым `test_proxy.py` | 1668 passed, 94 skipped, 0 failed, 0 errors; код `0`. |
+| `ast.parse(..., feature_version=(3, 9))` | Оба файла прошли статическую проверку; код `0`. |
+| Git / whitespace | `git diff --check`: код `0`. Для новых файлов `git diff --no-index --check -- /dev/null <файл>` не выдал whitespace-диагностик; код `1` означает отличие от пустого файла. Индекс пуст. |
+| Black, flake8, Python 3.9 и Linux | Не запускались: локально нет инструментов и нужных сред. AST-проверка не заменяет запуск на Python 3.9. |
+
+Предлагаемое сообщение коммита: `feat: implement byte-transparent Telnet proxy sessions`.
+
 ## Блокеры и риски
 
-- D01 снят как архитектурный блокер; production-приемка R1.2/T1 еще впереди.
+- D01 проверен на Windows/Python 3.14.6 локальными unit- и TCP-тестами; этап 02 принят после внешнего ревью.
 - D07 окончательная схема на 05; D08 протокол/доступ на 05–06; публичный общий бюджет failover на 04; Windows/POSIX shutdown CLI на 06.
-- R01–R09 обязательны; см. ARCHITECTURE.md. Python 3.9–3.13, Linux/macOS, полный production-набор, стиль, обычные дистрибутивы и документация не проверены.
+- R01–R09 обязательны; см. ARCHITECTURE.md. Python 3.9–3.13, Linux/macOS, стиль, обычные дистрибутивы и документация не проверены.
 - Перед подготовкой архитектурного коммита проверены ветка `feature/telnet-proxy` и HEAD baseline: diff отслеживаемых файлов и diff индекса были пусты. Пять проектных Markdown-файлов и прежние тестовые артефакты не отслеживались. Исходники и API не изменялись.
 
 ## Следующее действие
 
-Разрешенное сообщение архитектурного коммита: `docs: define Telnet proxy relay architecture`. После фиксации архитектуры дождаться отдельного разрешения на этап 02. Его объем: один upstream, без реализации ProxyServer/failover/statistics/CLI.
+Дождаться отдельного разрешения на начало этапа 03.
 
 ## Краткий журнал этапов
 
@@ -128,7 +155,7 @@ Black, flake8, Sphinx отсутствуют; tox -e black изменяет фа
 |---|---|---|
 | 00 | Успешно завершен 2026-12-10; D00 согласовано | `07a3b3ea0ea35fe515c126fd6654abab7ece8efd`; tox `py314`: 1593 passed, 94 skipped, код `0` |
 | 01 | Завершен и утвержден пользователем 2026-12-10; 01.1–01.9 завершены, исправления 01.9.1 выполнены | T01–T19: 3 × 19 PASS; архитектурный коммит разрешен |
-| 02 | Не начат, ожидает отдельного разрешения | — |
+| 02 | Завершен и принят после внешнего ревью | 75 passed в обычном режиме и под `-O`; штатный набор 1668 passed / 94 skipped |
 | 03 | Ожидает | — |
 | 04 | Ожидает | — |
 | 05 | Ожидает | — |
