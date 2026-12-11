@@ -2,6 +2,8 @@
 
 import os
 import sys
+import errno
+import builtins
 import asyncio
 import logging
 import socket
@@ -16,6 +18,7 @@ from telnetlib3.accessories import TRACE
 from telnetlib3.proxy import _RelayEvent, _RelayProtocol
 from telnetlib3.stream_reader import TelnetReader
 from telnetlib3.stream_writer import TelnetWriter
+from telnetlib3.proxy_server import ProxyServer
 from telnetlib3.tests.accessories import MockTransport
 
 
@@ -483,7 +486,12 @@ async def make_session():
         return transport
 
     def make(
-        *, address=("127.0.0.1", 41000), client=None, upstream=("upstream.invalid", 23), **options
+        *,
+        address=("127.0.0.1", 41000),
+        client=None,
+        upstream=("upstream.invalid", 23),
+        candidates=None,
+        **options,
     ):
         if client is None:
             client = make_transport(address)
@@ -495,7 +503,10 @@ async def make_session():
                 )
             )
         session = proxy.TelnetProxy._create(
-            session_id="session-1", client=client.side, upstream=upstream, **options
+            session_id="session-1",
+            client=client.side,
+            candidates=(upstream,) if candidates is None else candidates,
+            **options,
         )
         sessions.append(session)
         return session, client
@@ -607,7 +618,7 @@ async def test_real_loopback_dial_and_addresses(monkeypatch, host):
                 )
                 client = await bounded(asyncio.shield(accepted_client))
                 session = proxy.TelnetProxy._create(
-                    session_id="real", client=client, upstream=(host, target[1])
+                    session_id="real", client=client, candidates=((host, target[1]),)
                 )
                 assert session.client_address == client_writer.get_extra_info("sockname")
                 session._start()
@@ -897,9 +908,9 @@ async def test_eager_task_factory_registers_tasks_before_running(make_session, m
     def check_registration(method, field):
         original = getattr(session, method)
 
-        async def run():
+        async def run(*args):
             executed.append((field, getattr(session, field) is asyncio.current_task()))
-            await original()
+            await original(*args)
 
         monkeypatch.setattr(session, method, run)
 
@@ -1032,7 +1043,9 @@ async def tcp_relay():
                 await bounded(loop.sock_connect(client, listener.sockets[0].getsockname()))
                 side = await bounded(asyncio.shield(accepted))
                 session = proxy.TelnetProxy._create(
-                    session_id="relay", client=side, upstream=upstream_listener.getsockname()
+                    session_id="relay",
+                    client=side,
+                    candidates=(upstream_listener.getsockname(),),
                 )
                 session._start()
                 upstream, _ = await bounded(loop.sock_accept(upstream_listener))
@@ -1345,3 +1358,665 @@ async def test_forwarded_bytes_account_for_local_write(make_session, monkeypatch
     await bounded(session.wait_closed())
     assert upstream.writes == [payload]
     assert session._bytes_forwarded == [0 if immediate_loss else len(payload), 0]
+
+
+_PRIMARY = (("upstream-a.invalid", 23), ("upstream-b.invalid", 23))
+_BACKUP = (("backup-a.invalid", 23), ("backup-b.invalid", 23))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"upstreams": []},
+        {"upstreams": [("", 23)]},
+        {"upstreams": [("localhost", 0)]},
+        {"upstreams": [("localhost", 65536)]},
+        {"upstreams": [("localhost", True)]},
+        {"upstreams": [_PRIMARY[0], _PRIMARY[0]]},
+        {"backup_upstreams": [_PRIMARY[0]]},
+        {"backup_upstreams": [_BACKUP[0], _BACKUP[0]]},
+        {"host": ""},
+        {"port": -1},
+        {"port": True},
+        {"max_sessions": False},
+        {"max_sessions": 0},
+        {"max_sessions": 1.5},
+        {"load_balance": "first"},
+        {"connect_timeout": float("inf")},
+        {"close_timeout": float("nan")},
+        {"half_close_timeout": 0},
+        {"connect_timeout": True},
+    ],
+)
+def test_proxy_server_rejects_invalid_configuration(options):
+    with pytest.raises(ValueError):
+        ProxyServer(**{"upstreams": _PRIMARY, **options})
+
+
+async def test_proxy_server_close_before_start_and_one_loop():
+    server = ProxyServer(upstreams=_PRIMARY)
+    assert not server.is_serving() and server.addresses == () and server.get_sessions() == ()
+    assert not server.close_session("missing")
+    with pytest.raises(RuntimeError, match="has not started"):
+        await server.wait_closed()
+    server.close()
+    server.close()
+    await server.wait_closed()
+    with pytest.raises(RuntimeError, match="cannot be started again"):
+        await server.start()
+
+    def other_loop():
+        async def check():
+            for operation in (server.get_sessions, server.close, server.is_serving):
+                with pytest.raises(RuntimeError, match="different event loop"):
+                    operation()
+            with pytest.raises(RuntimeError, match="different event loop"):
+                await server.wait_closed()
+
+        asyncio.run(check())
+
+    await bounded(asyncio.get_running_loop().run_in_executor(None, other_loop))
+
+
+@asynccontextmanager
+async def running_proxy(upstreams=_PRIMARY, **options):
+    server = ProxyServer(upstreams=upstreams, port=0, **options)
+    await bounded(server.start())
+    try:
+        yield server
+    finally:
+        server.close()
+        await asyncio.wait_for(server.wait_closed(), 7)
+
+
+@pytest.mark.parametrize("balance", ["round_robin", "random"])
+async def test_proxy_server_candidate_order_and_unavailable_upstreams(monkeypatch, balance):
+    calls = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    primary = list(_PRIMARY)
+    backups = list(_BACKUP)
+    sampled = []
+
+    def reverse_sample(population, count):
+        sampled.append(tuple(population))
+        assert count == len(population)
+        return list(reversed(population))
+
+    async def reject(factory, host, port):
+        calls.put_nowait((host, port))
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "dial refused")
+
+    monkeypatch.setattr("telnetlib3.proxy_server.random.sample", reverse_sample)
+    async with running_proxy(primary, backup_upstreams=backups, load_balance=balance) as server:
+        primary.clear()
+        backups.reverse()
+        address = server.addresses[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "create_connection", reject)
+            for index in range(3):
+                with socket.socket() as peer:
+                    peer.setblocking(False)
+                    await bounded(loop.sock_connect(peer, address))
+                    received = [await bounded(calls.get()) for _ in range(4)]
+                    if balance == "random" or index == 1:
+                        assert received == [*_PRIMARY[::-1], *_BACKUP]
+                    else:
+                        assert received == [*_PRIMARY, *_BACKUP]
+                    assert await bounded(receive(peer)) == b""
+            assert calls.empty()
+        assert sampled == ([_PRIMARY] * 3 if balance == "random" else [])
+
+
+async def test_proxy_server_real_failover_and_parallel_wire_sessions():
+    loop = asyncio.get_running_loop()
+    with socket.socket() as refused, socket.socket() as backup:
+        for sock in (refused, backup):
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+        backup.listen()
+        async with running_proxy(
+            (refused.getsockname(),), backup_upstreams=(backup.getsockname(),), max_sessions=2
+        ) as server:
+            address = server.addresses[0]
+            with socket.socket() as first, socket.socket() as second:
+                for peer in (first, second):
+                    peer.setblocking(False)
+                await bounded(loop.sock_connect(first, address))
+                upstream_a, _ = await asyncio.wait_for(loop.sock_accept(backup), 8)
+                with upstream_a:
+                    await bounded(loop.sock_connect(second, address))
+                    upstream_b, _ = await asyncio.wait_for(loop.sock_accept(backup), 8)
+                    with upstream_b:
+                        snapshot = server.get_sessions()
+                        assert len(snapshot) == 2
+                        assert len({session.session_id for session in snapshot}) == 2
+                        with pytest.raises(RuntimeError, match="cannot be started again"):
+                            await server.start()
+                        for offset, (peer, upstream) in enumerate(
+                            ((first, upstream_a), (second, upstream_b))
+                        ):
+                            upstream.setblocking(False)
+                            request = bytes(range(256)) + bytes((offset,)) + b"\xff\xfb\x00"
+                            reply = b"\xff\xfa\x56\xff\xf0" + bytes((offset,)) + b"\xff\xff"
+                            await bounded(send_fin(peer, (request,)))
+                            assert await bounded(receive(upstream)) == request
+                            if offset == 0:
+                                with socket.socket() as overflow:
+                                    overflow.setblocking(False)
+                                    await bounded(loop.sock_connect(overflow, address))
+                                    assert await bounded(receive(overflow)) == b""
+                                assert server.get_sessions() == snapshot
+                            await bounded(send_fin(upstream, (reply,)))
+                            assert await bounded(receive(peer)) == reply
+                        await bounded(asyncio.gather(*(s.wait_closed() for s in snapshot)))
+                        assert server.get_sessions() == ()
+
+
+@pytest.mark.parametrize(
+    "error, retry",
+    [
+        (socket.gaierror(socket.EAI_NONAME, "DNS failed"), True),
+        (OSError(errno.EHOSTUNREACH, "host unreachable"), True),
+        (OSError(errno.EMFILE, "local descriptors exhausted"), False),
+        (OSError(errno.ENOBUFS, "local buffers exhausted"), False),
+        (OSError("Multiple exceptions: cannot be classified"), False),
+        (ValueError("invalid dial"), False),
+    ],
+)
+async def test_failover_classifies_pre_tcp_errors(make_session, monkeypatch, error, retry):
+    make, _ = make_session
+    session, _ = make(candidates=_PRIMARY)
+    attempts = []
+
+    async def dial(factory, host, port):
+        attempts.append((host, port))
+        raise error
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+    session._start()
+    await bounded(session.wait_closed())
+    assert attempts == list(_PRIMARY if retry else _PRIMARY[:1])
+    assert session._close_error is error
+
+
+@pytest.mark.skipif(not hasattr(builtins, "ExceptionGroup"), reason="requires exception groups")
+@pytest.mark.parametrize("local_failure", [False, True])
+async def test_all_errors_used_only_when_supported(make_session, monkeypatch, local_failure):
+    make, _ = make_session
+    session, _ = make(candidates=_PRIMARY)
+    attempts = []
+    failures = [OSError(errno.ECONNREFUSED, "refused"), OSError(errno.ENETUNREACH, "unreachable")]
+    if local_failure:
+        failures.append(OSError(errno.ENOMEM, "local memory"))
+
+    async def dial(factory, host, port, *, all_errors=False):
+        attempts.append(((host, port), all_errors))
+        raise builtins.ExceptionGroup("dial", failures)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+    session._start()
+    await bounded(session.wait_closed())
+    expected = _PRIMARY[:1] if local_failure else _PRIMARY
+    assert attempts == [(address, True) for address in expected]
+
+
+async def test_never_fails_over_after_tcp_success(make_session, monkeypatch):
+    make, make_transport = make_session
+    session, _ = make(candidates=_PRIMARY)
+    attempts = []
+    transport = make_transport(("127.0.0.1", 23))
+    failure = OSError(errno.ECONNRESET, "failure after TCP connect")
+
+    async def dial(factory, host, port):
+        attempts.append((host, port))
+        transport.attach(factory())
+        raise failure
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+    session._start()
+    await bounded(session.wait_closed())
+    assert attempts == [_PRIMARY[0]]
+    assert session._close_error is failure
+    assert session.upstream_address == transport.get_extra_info("peername")
+
+
+@pytest.mark.parametrize("exhaust_budget", [False, True])
+async def test_failover_waits_for_timed_out_attempt_cleanup(
+    make_session, monkeypatch, exhaust_budget
+):
+    make, make_transport = make_session
+    session, _ = make(candidates=_PRIMARY, connect_timeout=0.1)
+    late_transport = make_transport(("127.0.0.1", 23), auto_lost=False)
+    attempts = []
+    attached = asyncio.Event()
+    resume = asyncio.Event()
+    if exhaust_budget:
+        monkeypatch.setattr(proxy, "_CONNECT_BUDGET", 0.25)
+
+    async def dial(factory, host, port):
+        attempts.append((host, port))
+        if (host, port) == _PRIMARY[1]:
+            raise OSError(errno.ECONNREFUSED, "backup refused")
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            late_transport.attach(factory())
+            attached.set()
+            return late_transport, late_transport.side
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+    try:
+        session._start()
+        await bounded(attached.wait())
+        assert late_transport.close_calls == 1
+        assert attempts == [_PRIMARY[0]]
+        if exhaust_budget:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(session.wait_closed(), 0.35)
+            assert session.is_closing() and not session._closed.done()
+            assert str(session._close_error) == "Upstream connection budget expired"
+        late_transport.lose()
+        assert attempts == [_PRIMARY[0]]
+        await bounded(session.wait_closed())
+        assert attempts == list(_PRIMARY[:1] if exhaust_budget else _PRIMARY)
+    finally:
+        resume.set()
+
+
+async def test_proxy_server_slots_held_until_actual_cleanup(monkeypatch):
+    loop = asyncio.get_running_loop()
+    pending = asyncio.Event()
+    actual_dial = loop.create_connection
+
+    async def connect(factory, host, port):
+        if (host, port) in _PRIMARY:
+            pending.set()
+            await loop.create_future()
+        return await actual_dial(factory, host, port)
+
+    async with running_proxy(max_sessions=1) as server:
+        address = server.addresses[0]
+        monkeypatch.setattr(loop, "create_connection", connect)
+        with socket.socket() as first, socket.socket() as second:
+            for peer in (first, second):
+                peer.setblocking(False)
+            await bounded(loop.sock_connect(first, address))
+            await bounded(pending.wait())
+            (session,) = server.get_sessions()
+            assert session._state is proxy._SessionState.CONNECTING
+            assert server._next_upstream == 1
+            await bounded(loop.sock_connect(second, address))
+            assert await bounded(receive(second)) == b""
+            assert server.get_sessions() == (session,) and server._next_upstream == 1
+            assert server.close_session(session.session_id)
+            assert server.get_sessions() == (session,)
+            assert server.close_session(session.session_id)
+            await bounded(session.wait_closed())
+            assert not server.close_session(session.session_id)
+        pending.clear()
+        with socket.socket() as third:
+            third.setblocking(False)
+            await bounded(loop.sock_connect(third, address))
+            await bounded(pending.wait())
+            (next_session,) = server.get_sessions()
+            assert next_session._candidates == _PRIMARY[::-1]
+            assert next_session.session_id != session.session_id
+
+
+@pytest.mark.parametrize("caller_cancelled", [False, True], ids=["close", "caller-cancel"])
+async def test_proxy_server_closes_late_listener_from_startup(monkeypatch, caller_cancelled):
+    server = ProxyServer(upstreams=_PRIMARY, port=0)
+    bind_listeners = server._bind_listeners
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+    listeners = []
+
+    async def delayed():
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+        bound_sockets = await bind_listeners()
+        listeners.extend(bound_sockets)
+        return bound_sockets
+
+    monkeypatch.setattr(server, "_bind_listeners", delayed)
+    starting = asyncio.create_task(server.start())
+    try:
+        await bounded(entered.wait())
+        with pytest.raises(RuntimeError, match="cannot be started again"):
+            await server.start()
+        if caller_cancelled:
+            starting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await bounded(starting)
+        else:
+            server.close()
+            with pytest.raises(RuntimeError, match="closed during startup"):
+                await bounded(starting)
+        await bounded(cancelled.wait())
+        assert not server._closed.done() and not server.is_serving()
+        release.set()
+        await bounded(server.wait_closed())
+        assert len(listeners) == 1 and listeners[0].fileno() == -1
+    finally:
+        release.set()
+        server.close()
+        await asyncio.gather(starting, return_exceptions=True)
+        await bounded(server.wait_closed())
+
+
+async def test_proxy_server_preserves_bind_error(monkeypatch):
+    failure = OSError(errno.EADDRINUSE, "listener address in use")
+
+    async def fail(*args, **kwargs):
+        raise failure
+
+    server = ProxyServer(upstreams=_PRIMARY, port=0)
+    monkeypatch.setattr(server, "_bind_listeners", fail)
+    with pytest.raises(OSError) as exc:
+        await server.start()
+    assert exc.value is failure
+    await bounded(server.wait_closed())
+
+
+async def test_proxy_server_start_task_cancellation_closes_server(monkeypatch):
+    async def cancel(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    server = ProxyServer(upstreams=_PRIMARY, port=0)
+    monkeypatch.setattr(server, "_bind_listeners", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await bounded(server.start())
+    await bounded(server.wait_closed())
+
+
+async def test_proxy_server_partial_initialization_retains_reserved_slot(monkeypatch):
+    async with running_proxy(max_sessions=1) as server:
+        broken = SessionTransport(("127.0.0.1", 40100), auto_lost=False)
+        refused = SessionTransport(("127.0.0.1", 40101), auto_lost=False)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("reader initialization failed")
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(proxy, "TelnetReader", fail)
+                broken.attach(server._make_client())
+            refused.attach(server._make_client())
+            assert server.get_sessions() == ()
+            assert broken.close_calls == refused.close_calls == 1
+            assert server._reservations == {broken.side}
+            assert server._next_upstream == 0
+        finally:
+            refused.lose()
+            broken.lose()
+        assert server._reservations == {broken.side}
+        await next_turn()
+        assert not server._reservations and not server._pending
+
+
+async def test_proxy_server_shutdown_keeps_unconfirmed_sessions(monkeypatch):
+    loop = asyncio.get_running_loop()
+    dial_started = asyncio.Queue()
+    # Keep both the session and server shutdown deadlines short.
+    monkeypatch.setattr(proxy, "_ABORT_GRACE", 0.1)
+    monkeypatch.setattr("telnetlib3.proxy_server._ABORT_GRACE", 0.1)
+
+    async def dial(factory, host, port):
+        dial_started.put_nowait((host, port))
+        await loop.create_future()
+
+    monkeypatch.setattr(loop, "create_connection", dial)
+    async with running_proxy(close_timeout=0.05, max_sessions=2) as server:
+        clients = [
+            SessionTransport(("127.0.0.1", 40100 + index), auto_lost=False)
+            for index in range(2)
+        ]
+        for transport in clients:
+            transport.abort = lambda: None
+            transport.attach(server._make_client())
+        try:
+            await bounded(dial_started.get())
+            await bounded(dial_started.get())
+            snapshot = server.get_sessions()
+            server.close()
+            cleanup = server._cleanup_task
+            server.close()
+            assert server._cleanup_task is cleanup
+            assert server.addresses == () and not server.is_serving()
+            assert all(session.is_closing() for session in snapshot)
+            with pytest.raises(asyncio.TimeoutError, match="shutdown was not confirmed"):
+                await bounded(server.wait_closed())
+            assert all(transport.close_calls == 1 for transport in clients)
+            assert server.get_sessions() == snapshot
+            clients[0].lose()
+            await bounded(asyncio.shield(snapshot[0]._closed))
+            await bounded(snapshot[0].wait_closed())
+            await next_turn()
+            assert server.get_sessions() == snapshot[1:]
+            assert not server._closed.done()
+        finally:
+            for transport in clients:
+                if not transport.side.lost:
+                    transport.lose()
+            await bounded(asyncio.shield(server._closed))
+        await bounded(server.wait_closed())
+        assert server.get_sessions() == ()
+        assert server._start_task.done() and server._cleanup_task.done()
+        assert all(task.done() for session in snapshot for task in session._work_tasks())
+
+
+@pytest.mark.parametrize("backend", ["SelectorEventLoop", "ProactorEventLoop"])
+def test_proxy_server_late_real_accept_callback_on_shutdown(monkeypatch, backend):
+    factory = getattr(asyncio, backend, None)
+    if factory is None:
+        pytest.skip(f"{backend} unavailable")
+
+    async def race():
+        loop = asyncio.get_running_loop()
+        server = ProxyServer(upstreams=_PRIMARY, port=0)
+        make_client = server._make_client
+        reserve = server._reserve
+        admitted = []
+        protocols = []
+
+        def instrumented_factory():
+            side = make_client()
+            protocols.append(side)
+            # The backend queues connection_made after protocol_factory returns.
+            loop.call_soon(server.close)
+            return side
+
+        def observe_reserve(side):
+            admitted.append((server.is_serving(), reserve(side), server._closed.done()))
+            return admitted[-1][1]
+
+        monkeypatch.setattr(server, "_make_client", instrumented_factory)
+        monkeypatch.setattr(server, "_reserve", observe_reserve)
+        await bounded(server.start())
+        try:
+            with socket.socket() as peer:
+                peer.setblocking(False)
+                await bounded(loop.sock_connect(peer, server.addresses[0]))
+                assert await bounded(receive(peer)) == b""
+                await bounded(server.wait_closed())
+                assert admitted == [(False, False, False)]
+                assert len(protocols) == 1 and protocols[0].lost
+                assert not server._pending and server.get_sessions() == ()
+        finally:
+            server.close()
+            await bounded(server.wait_closed())
+
+    loop = factory()
+    try:
+        loop.run_until_complete(race())
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("backend", ["SelectorEventLoop", "ProactorEventLoop"])
+def test_proxy_server_shutdown_before_accepted_socket_factory(monkeypatch, backend):
+    factory = getattr(asyncio, backend, None)
+    if factory is None:
+        pytest.skip(f"{backend} unavailable")
+
+    async def race():
+        loop = asyncio.get_running_loop()
+        server = ProxyServer(upstreams=_PRIMARY, port=0, close_timeout=0.05)
+        accepted = []
+        errors = []
+        loop.set_debug(True)
+
+        def report_error(loop, context):
+            errors.append(type(context.get("exception")).__name__)
+            loop.default_exception_handler(context)
+
+        loop.set_exception_handler(report_error)
+        if backend == "SelectorEventLoop":
+            accept = loop._sock_accept
+
+            def intercept(future, listener):
+                accept(future, listener)
+                if future.done() and not future.cancelled():
+                    conn, _ = future.result()
+                    accepted.append(conn)
+                    server.close()
+
+            monkeypatch.setattr(loop, "_sock_accept", intercept)
+        else:
+            accept = loop._proactor.accept
+
+            def close_before_factory(future):
+                if not future.cancelled():
+                    conn, _ = future.result()
+                    accepted.append(conn)
+                    server.close()
+
+            def intercept(listener):
+                future = accept(listener)
+                # The accept worker's wakeup follows this callback.
+                future.add_done_callback(close_before_factory)
+                return future
+
+            monkeypatch.setattr(loop._proactor, "accept", intercept)
+
+        await bounded(server.start())
+        try:
+            with socket.socket() as peer:
+                peer.setblocking(False)
+                await bounded(loop.sock_connect(peer, server.addresses[0]))
+                try:
+                    await bounded(server.wait_closed())
+                except asyncio.TimeoutError as exc:
+                    pytest.fail(
+                        f"{exc}; state={server._state.name}; "
+                        f"pending={list(server._pending.values())!r}; "
+                        f"listener tasks={len(server._accept_tasks)}; "
+                        f"accepted sockets open={[conn.fileno() != -1 for conn in accepted]}; "
+                        f"loop errors={errors}",
+                        pytrace=False,
+                    )
+                assert len(accepted) == 1 and accepted[0].fileno() == -1
+                assert await bounded(receive(peer)) == b""
+                assert not errors
+                assert not server._pending and not server.get_sessions()
+                assert server._state.name == "CLOSED"
+                assert server._start_task.done() and server._cleanup_task.done()
+                assert not (asyncio.all_tasks() - {asyncio.current_task()})
+        finally:
+            server.close()
+            # Test-owned references must not keep leaked sockets alive after reporting.
+            for conn in accepted:
+                conn.close()
+
+    loop = factory()
+    try:
+        loop.run_until_complete(race())
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("backend", ["SelectorEventLoop", "ProactorEventLoop"])
+def test_proxy_server_cancels_idle_accept_on_shutdown(backend):
+    factory = getattr(asyncio, backend, None)
+    if factory is None:
+        pytest.skip(f"{backend} unavailable")
+
+    async def race():
+        server = ProxyServer(upstreams=_PRIMARY, port=0)
+        await bounded(server.start())
+        await next_turn()
+        ((listener, accept_task),) = server._accept_tasks.items()
+        try:
+            assert listener in server._accepting
+        finally:
+            server.close()
+            await bounded(server.wait_closed())
+        assert listener.fileno() == -1 and accept_task.cancelled()
+        assert not server._accept_tasks and not server._pending
+        assert not (asyncio.all_tasks() - {asyncio.current_task()})
+
+    loop = factory()
+    try:
+        loop.run_until_complete(race())
+    finally:
+        loop.close()
+
+
+async def test_proxy_server_tracks_factory_already_queued_at_close(monkeypatch):
+    loop = asyncio.get_running_loop()
+    connect_accepted_socket = loop.connect_accepted_socket
+    transferring = asyncio.Event()
+    release = asyncio.Event()
+    accepted = []
+
+    async def delayed(factory, conn):
+        accepted.append(conn)
+        transferring.set()
+        await release.wait()
+        return await connect_accepted_socket(factory, conn)
+
+    monkeypatch.setattr(loop, "connect_accepted_socket", delayed)
+    async with running_proxy() as server:
+        with socket.socket() as peer:
+            peer.setblocking(False)
+            await bounded(loop.sock_connect(peer, server.addresses[0]))
+            await bounded(transferring.wait())
+            server.close()
+            waiter = asyncio.create_task(server.wait_closed())
+            try:
+                await next_turn()
+                assert not server._closed.done() and accepted[0].fileno() != -1
+                assert server._next_upstream == 0
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            finally:
+                release.set()
+            await bounded(server.wait_closed())
+            assert await bounded(receive(peer)) == b""
+            assert accepted[0].fileno() == -1
+            assert not (server._pending or server._accept_tasks or server.get_sessions())
+
+
+async def test_proxy_server_closes_raw_socket_when_transport_creation_fails(monkeypatch):
+    loop = asyncio.get_running_loop()
+    accepted = []
+
+    async def fail(factory, conn):
+        accepted.append(conn)
+        raise OSError("transport setup failed")
+
+    monkeypatch.setattr(loop, "connect_accepted_socket", fail)
+    async with running_proxy() as server:
+        with socket.socket() as peer:
+            peer.setblocking(False)
+            await bounded(loop.sock_connect(peer, server.addresses[0]))
+            assert await bounded(receive(peer)) == b""
+            assert len(accepted) == 1 and accepted[0].fileno() == -1
+            assert not server._pending and server.get_sessions() == ()
+            assert server.is_serving()

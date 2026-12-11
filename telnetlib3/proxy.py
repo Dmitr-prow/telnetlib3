@@ -1,7 +1,11 @@
 """Byte-transparent Telnet relay sessions and their transport protocol."""
 
 import asyncio
+import builtins
+import errno
+import inspect
 import logging
+import socket
 from enum import Enum, auto
 from typing import Any, Callable, Coroutine, Optional, Tuple, Union, cast
 
@@ -15,6 +19,40 @@ TCPAddress = Union[Tuple[str, int], Tuple[str, int, int, int]]
 
 _RELAY_CHUNK = 16 * 1024
 _ABORT_GRACE = 1.0
+_CONNECT_BUDGET = 30.0
+
+_DNS_FAILURES = {
+    socket.EAI_AGAIN,
+    socket.EAI_NONAME,
+    getattr(socket, "EAI_NODATA", socket.EAI_NONAME),
+}
+_TCP_FAILURES = {
+    errno.ECONNABORTED,
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.EHOSTUNREACH,
+    errno.ENETDOWN,
+    errno.ENETUNREACH,
+    errno.ETIMEDOUT,
+}
+# Proactor can report Win32 status codes rather than Winsock or POSIX errno.
+_WINDOWS_FAILURES = {1225, 1231, 1232, 1236, 10050, 10051, 10053, 10054, 10060, 10061, 10065}
+_EXCEPTION_GROUP = getattr(builtins, "BaseExceptionGroup", ())
+
+
+def _can_fail_over(error: BaseException) -> bool:
+    if isinstance(error, _EXCEPTION_GROUP):
+        return bool(error.exceptions) and all(_can_fail_over(exc) for exc in error.exceptions)
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    if isinstance(error, socket.gaierror):
+        return error.errno in _DNS_FAILURES
+    if isinstance(error, OSError):
+        winerror = getattr(error, "winerror", None)
+        if winerror is not None:
+            return winerror in _WINDOWS_FAILURES
+        return error.errno in _TCP_FAILURES or error.errno in _WINDOWS_FAILURES
+    return False
 
 
 class _RelayEvent(Enum):
@@ -219,7 +257,7 @@ class TelnetProxy:
         client: _RelayProtocol,
         client_address: TCPAddress,
         client_transport: asyncio.Transport,
-        upstream: Upstream,
+        candidates: Tuple[Upstream, ...],
         connect_timeout: float,
         half_close_timeout: float,
         close_timeout: float,
@@ -229,7 +267,7 @@ class TelnetProxy:
         self._session_id = session_id
         self._client = client
         self._client_address = client_address
-        self._upstream = upstream
+        self._candidates = candidates
         self._upstream_address: Optional[TCPAddress] = None
         self._connect_timeout = connect_timeout
         self._half_close_timeout = half_close_timeout
@@ -242,9 +280,7 @@ class TelnetProxy:
         self._resources_changed = asyncio.Event()
         self._transports = {client_transport: False}
         self._aborting = False
-        self._upstream_protocol = _RelayProtocol(
-            server_side=False, on_transport=self._register_upstream, on_event=self._on_event
-        )
+        self._upstream_protocol = self._new_upstream_protocol()
         self._run_task: Optional[asyncio.Task[None]] = None
         self._connect_task: Optional[asyncio.Task[None]] = None
         self._cleanup_task: Optional[asyncio.Task[None]] = None
@@ -252,7 +288,11 @@ class TelnetProxy:
         # Client to upstream, then upstream to client.
         self._bytes_forwarded = [0, 0]
         self._factory_called = False
+        self._connect_cancel_requested = False
+        self._attempt_expired: Optional[asyncio.Future[None]] = None
+        self._can_try_next = False
         self._connect_deadline: Optional[float] = None
+        self._connect_budget_deadline: Optional[float] = None
         self._half_close_deadline: Optional[float] = None
         self._deadline_timer: Optional[asyncio.TimerHandle] = None
 
@@ -262,7 +302,7 @@ class TelnetProxy:
         *,
         session_id: str,
         client: _RelayProtocol,
-        upstream: Upstream,
+        candidates: Tuple[Upstream, ...],
         connect_timeout: float = 10.0,
         half_close_timeout: float = 30.0,
         close_timeout: float = 5.0,
@@ -290,7 +330,7 @@ class TelnetProxy:
             client=client,
             client_address=_peer_address(transport),
             client_transport=transport,
-            upstream=upstream,
+            candidates=candidates,
             connect_timeout=connect_timeout,
             half_close_timeout=half_close_timeout,
             close_timeout=close_timeout,
@@ -328,6 +368,10 @@ class TelnetProxy:
         self._check_loop()
         if not self._closed.done() and not await asyncio.shield(self._close_within_budget):
             raise asyncio.TimeoutError("Relay shutdown was not confirmed")
+
+    def _add_closed_callback(self, callback: Callable[["TelnetProxy"], None]) -> None:
+        """Notify the session owner only when all resources are confirmed closed."""
+        self._closed.add_done_callback(lambda future: callback(self))
 
     def _check_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -405,35 +449,110 @@ class TelnetProxy:
             await writer.drain()
 
     async def _dial(self) -> None:
+        # Older loops may flatten different address errors into an OSError with no errno.
+        try:
+            all_errors = inspect.signature(self._loop.create_connection).parameters.get(
+                "all_errors"
+            )
+            supports_all_errors = all_errors is not None and all_errors.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        except (TypeError, ValueError):
+            supports_all_errors = False
+
+        self._connect_budget_deadline = self._loop.time() + _CONNECT_BUDGET
+        for index, address in enumerate(self._candidates):
+            self._can_try_next = index + 1 < len(self._candidates)
+            if index:
+                self._upstream_protocol = self._new_upstream_protocol()
+            error = await self._attempt(address, supports_all_errors)
+            if self.is_closing() or error is None:
+                return
+            if not self._can_try_next or not _can_fail_over(error):
+                raise error
+            await self._finish_failed_attempt()
+            if self.is_closing():
+                return
+
+    def _new_upstream_protocol(self) -> _RelayProtocol:
+        return _RelayProtocol(
+            server_side=False, on_transport=self._register_upstream, on_event=self._on_event
+        )
+
+    async def _attempt(self, address: Upstream, all_errors: bool) -> Optional[BaseException]:
+        if not self._check_deadlines():
+            return None
+        self._factory_called = False
+        self._connect_cancel_requested = False
+        expired = self._attempt_expired = self._loop.create_future()
         self._connect_deadline = self._loop.time() + self._connect_timeout
         self._schedule_deadline()
-        self._connect_task = self._start_task(self._open_upstream)
-        self._connect_task.add_done_callback(self._work_done)
-        await asyncio.shield(self._connect_task)
+        task = self._connect_task = self._start_task(
+            lambda: self._open_upstream(address, all_errors)
+        )
+        task.add_done_callback(self._work_done)
+        await asyncio.wait((task, expired), return_when=asyncio.FIRST_COMPLETED)
+        # Resolve the timer/task race using the monotonic deadline, not callback order.
+        if not self._check_deadlines():
+            return None
+        if expired.done():
+            self._cancel_dial()
+            await asyncio.wait((task,))
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None and (self._factory_called or not _can_fail_over(error)):
+                    raise error
+            return asyncio.TimeoutError("Upstream connection timed out")
+        self._connect_deadline = None
+        self._schedule_deadline()
+        if task.cancelled():
+            raise asyncio.CancelledError
+        error = task.exception()
+        if error is not None:
+            if self._factory_called:
+                raise error
+            return error
 
         upstream = self._upstream_protocol
         if self.is_closing():
-            return
+            return None
         ready = await asyncio.shield(upstream.ready)
         if upstream.init_error is not None:
             raise upstream.init_error
         if not ready or upstream.reader is None or upstream.writer is None:
             raise RuntimeError("Upstream relay streams are not ready")
+        return None
+
+    async def _finish_failed_attempt(self) -> None:
+        transport = self._upstream_protocol.transport
+        if transport is not None:
+            self._close_transport(transport)
+            while not self._transports[transport]:
+                await self._resources_changed.wait()
+                self._resources_changed.clear()
+            del self._transports[transport]
 
     def _protocol_factory(self) -> _RelayProtocol:
         self._factory_called = True
+        self._check_deadlines()
+        if not self.is_closing() and not self._attempt_timed_out():
+            self._connect_deadline = None
+            self._connect_budget_deadline = None
+            self._schedule_deadline()
         return self._upstream_protocol
 
-    async def _open_upstream(self) -> None:
-        if not self._check_deadlines():
+    async def _open_upstream(self, address: Upstream, all_errors: bool) -> None:
+        if not self._check_deadlines() or self._attempt_timed_out():
             return
+        options = {"all_errors": True} if all_errors else {}
         transport, side = await self._loop.create_connection(
-            self._protocol_factory, *self._upstream
+            self._protocol_factory, *address, **options
         )
         # Track the returned resource even if a loop violates the expected handoff.
         registered = transport in self._transports
         self._transports.setdefault(transport, False)
-        if not registered and self.is_closing():
+        if not registered and (self.is_closing() or self._attempt_timed_out()):
             self._close_transport(transport)
         if (
             not registered
@@ -448,11 +567,9 @@ class TelnetProxy:
             self._begin_close(RuntimeError("Upstream protocol did not register a transport"))
             return False
         self._transports.setdefault(transport, False)
-        if not self._check_deadlines():
+        if not self._check_deadlines() or self._attempt_timed_out():
             self._close_transport(transport)
             return False
-        self._connect_deadline = None
-        self._schedule_deadline()
         try:
             self._upstream_address = _peer_address(transport)
         except Exception as exc:
@@ -466,7 +583,8 @@ class TelnetProxy:
         elif event is _RelayEvent.INIT_FAILED:
             self._begin_close(side.init_error)
         elif event is _RelayEvent.LOST:
-            self._begin_close(side.loss)
+            if side is self._client or not self._attempt_timed_out():
+                self._begin_close(side.loss)
             # The transport may release the socket after returning from connection_lost().
             self._loop.call_soon(self._confirm_transport_closed, side.transport)
         # READY is consumed through the shielded readiness future.
@@ -480,7 +598,11 @@ class TelnetProxy:
     def _schedule_deadline(self) -> None:
         if self._deadline_timer is not None:
             self._deadline_timer.cancel()
-        deadlines = (self._connect_deadline, self._half_close_deadline)
+        deadlines = (
+            self._connect_deadline,
+            self._connect_budget_deadline,
+            self._half_close_deadline,
+        )
         deadline = min((value for value in deadlines if value is not None), default=None)
         self._deadline_timer = (
             self._loop.call_at(deadline, self._on_deadline) if deadline is not None else None
@@ -495,17 +617,31 @@ class TelnetProxy:
         if self.is_closing():
             return False
         now = self._loop.time()
-        half_close = self._half_close_deadline
-        connect = self._connect_deadline
-        if (
-            half_close is not None
-            and now >= half_close
-            and (connect is None or half_close <= connect)
-        ):
+        if self._half_close_deadline is not None and now >= self._half_close_deadline:
             self._begin_close(asyncio.TimeoutError("Relay half-close deadline expired"))
-        elif connect is not None and now >= connect:
-            self._begin_close(asyncio.TimeoutError("Upstream connection timed out"))
+        elif self._connect_budget_deadline is not None and now >= self._connect_budget_deadline:
+            self._begin_close(asyncio.TimeoutError("Upstream connection budget expired"))
+        elif self._connect_deadline is not None and now >= self._connect_deadline:
+            if self._can_try_next and self._attempt_expired is not None:
+                self._connect_deadline = None
+                self._attempt_expired.set_result(None)
+            else:
+                self._begin_close(asyncio.TimeoutError("Upstream connection timed out"))
         return not self.is_closing()
+
+    def _attempt_timed_out(self) -> bool:
+        return self._attempt_expired is not None and self._attempt_expired.done()
+
+    def _cancel_dial(self) -> None:
+        task = self._connect_task
+        if (
+            task is not None
+            and not task.done()
+            and not self._factory_called
+            and not self._connect_cancel_requested
+        ):
+            self._connect_cancel_requested = True
+            task.cancel()
 
     def _begin_close(self, error: Optional[Exception] = None) -> None:
         if self.is_closing():
@@ -526,12 +662,7 @@ class TelnetProxy:
         for task in (self._run_task, *self._relay_tasks):
             if task is not None and not task.done():
                 task.cancel()
-        if (
-            self._connect_task is not None
-            and not self._connect_task.done()
-            and not self._factory_called
-        ):
-            self._connect_task.cancel()
+        self._cancel_dial()
         # Once the factory has run, let create_connection settle its transport
         # handoff. The cancelled coordinator cannot publish RELAYING.
         for transport in tuple(self._transports):
@@ -590,7 +721,9 @@ class TelnetProxy:
 
     def _work_done(self, task: asyncio.Task[None]) -> None:
         error = None if task.cancelled() else task.exception()
-        if task is self._run_task or task.cancelled() or error is not None:
+        if task is not self._connect_task and (
+            task is self._run_task or task.cancelled() or error is not None
+        ):
             self._begin_close(error)
         self._resource_finished()
 

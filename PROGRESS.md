@@ -6,7 +6,8 @@
 - Этап **00 — Среда и baseline** успешно завершен 2026-12-10; решение D00 согласовано пользователем.
 - Этап **01 — Архитектура** завершен и утвержден пользователем 2026-12-10. Подэтапы 01.1–01.9 завершены; документы перенесены в локальный репозиторий, финальные исправления 01.9.1 выполнены.
 - Этап **02 — TelnetProxy** завершен и принят пользователем после внешнего ревью исходников и тестов. Подэтапы 02.5–02.9 объединены в одну функциональную итерацию.
-- `TelnetProxy` доступен из `telnetlib3.proxy`; публичный контракт D03 сохранен. К этапу 03 (`ProxyServer`) не переходили.
+- Этапы **03–04 — ProxyServer, балансировка и failover** завершены и приняты после внешнего ревью. Исправление R08 дополнительно подтверждено независимыми экспериментами на Linux / Python 3.13.5 / Selector: 4 PASS.
+- `TelnetProxy` и `ProxyServer` доступны из `telnetlib3.proxy` и `telnetlib3.proxy_server` соответственно; публичный контракт D03 сохранен.
 - Источник требований: `SPECIFICATION.md`.
 - План: `ROADMAP.md`.
 - Согласованная архитектура и журнал решений: `ARCHITECTURE.md`.
@@ -21,6 +22,7 @@
 | Base commit | `07a3b3ea0ea35fe515c126fd6654abab7ece8efd` — MUD server resource exhaustion and MCCP2/3 compliance (#152), 2026-11-17 |
 | HEAD до архитектурного коммита | `07a3b3ea0ea35fe515c126fd6654abab7ece8efd` |
 | HEAD до коммита этапа 02 | `536ea81fe837d34ca2696e56eff59b706e0f4ae4` |
+| Коммит принятого этапа 02 / база итерации 03–04 | `c89f40b244f47f4a14de3cecda1b03ee54b03455` |
 | Рабочая ветка | `feature/telnet-proxy` |
 | ОС | Windows 10 Pro, `10.0.19045`; PowerShell |
 | Git | `2.56.1.windows.2` |
@@ -138,16 +140,61 @@ Black, flake8, Sphinx отсутствуют; tox -e black изменяет фа
 
 Предлагаемое сообщение коммита: `feat: implement byte-transparent Telnet proxy sessions`.
 
+## Этапы 03–04 — ProxyServer, балансировка и failover
+
+- `telnetlib3/proxy_server.py`: listener и жизненный цикл D04, синхронное резервирование/публикация, реестр, закрытие сессий, round-robin и random. Слот освобождается только после подтвержденного cleanup.
+- `telnetlib3/proxy.py`: последовательные попытки, новый протокол на кандидата, неизменяемый порядок, внутренний общий бюджет 30 с и классификация D06. Прозрачный байтовый relay и публичный API сессии сохранены.
+- `telnetlib3/tests/test_proxy.py`: 75 принятых сценариев и 44 новых. Реальные IPv4 loopback-соединения проверяют failover, изоляцию, лимит при half-close, байты/IAC и поздний `connection_made()` на Selector и Proactor. Управляемые сценарии проверяют ошибочные пути и подтверждение cleanup.
+
+Фактические команды на Windows 10 / Python 3.14.6:
+
+```powershell
+$py = '.\.tox\py314\Scripts\python.exe'
+& $py -B -m pytest -o 'addopts=' -p no:cacheprovider --strict-markers --timeout=15 -q telnetlib3/tests/test_proxy.py
+& $py -B -O -m pytest -o 'addopts=' -p no:cacheprovider --assert=rewrite --strict-markers --timeout=15 -q telnetlib3/tests/test_proxy.py
+& $py -B -m pytest -o 'addopts=' -p no:cacheprovider --strict-markers --timeout=15 -v -k late_real_accept_callback_on_shutdown telnetlib3/tests/test_proxy.py
+& $py -B -m pytest --strict-markers --verbose --durations=10 "--junit-xml=$xml" "--cov-report=xml:$cov" telnetlib3/tests
+```
+
+Для `-O` задан `TELNETLIB3_EXPECT_OPTIMIZED=1` с проверкой `sys.flags.optimize` внутри теста. Полный набор запускался с `TERM=xterm-256color` и штатными параметрами `tox.ini`; отчеты `telnet-stage03-04-junit.xml` и `telnet-stage03-04-coverage.xml` находятся в `%LOCALAPPDATA%\Temp\opencode`.
+
+| Проверка | Результат |
+|---|---|
+| Целевой набор, обычный режим | 119 passed, 0 skipped; код `0`. |
+| Целевой набор, `-O` | 119 passed, 0 skipped; код `0`. |
+| Поздний accept на Selector/Proactor | Оба варианта прошли; код `0`. |
+| Полный набор | 1712 passed, 94 skipped, 0 failed, 0 errors; код `0`. |
+| Статический синтаксис Python 3.9 и Git | Три Python-файла прошли `ast.parse(..., feature_version=(3, 9))`; `git diff --check` без замечаний, отдельно проверен новый файл. |
+| Black, flake8, Python 3.9 и Linux | Не запускались: нет установленных инструментов и нужных сред. AST-проверка не заменяет запуск на Python 3.9. |
+
+Предлагаемое сообщение коммита: `feat: add Telnet proxy server with balancing and failover`.
+
+### Исправление R08 после внешнего ревью
+
+Добавлен `test_proxy_server_shutdown_before_accepted_socket_factory` для реального TCP на Selector и Proactor. Прежняя проверка остановки после вызова factory сохранена. До исправления на Windows / Python 3.14.6 оба варианта подтвердили внешний отчет Linux / Python 3.13.5: listener остановлен, но есть `_pending=[None]`, принятый сокет не закрыт к моменту проверки, `Server._attach()` дает `AssertionError`, `wait_closed()` возвращает `TimeoutError`. Под `-O` проверка `_attach()` исчезала, но оба варианта падали из-за `TypeError` при отсоединении транспорта. Локального Linux и Python 3.9 нет.
+
+После согласования D04 listener переведен на `loop.sock_accept()` и `loop.connect_accepted_socket()`. Сырой сокет закрывается при позднем accept или ошибке до создания транспорта. Shutdown ждет задачи приема и передачи, а для созданных транспортов — подтверждения `connection_lost()`. Тесты позднего приема проверяют фактическое закрытие сокета, завершение задач и `CLOSED`; добавлены обе проверки отмены незавершенного accept и проверка ошибки передачи.
+
+| Проверка после исправления (Windows / Python 3.14.6) | Результат |
+|---|---|
+| Целевой набор, обычный режим и `-O` | По 124 passed, код `0`; под `-O` проверен `sys.flags.optimize`. |
+| Selector / Proactor: поздние callbacks до и после factory, отмена незавершенного accept | 6 passed, 118 deselected, код `0`. |
+| Полный набор | 1717 passed, 94 skipped, код `0`; отчеты `telnet-r08-fixed-junit.xml` и `telnet-r08-fixed-coverage.xml` в `%LOCALAPPDATA%\Temp\opencode`. |
+| AST Python 3.9 и Git whitespace | Статическая проверка трех Python-файлов прошла, whitespace-диагностик нет. |
+
+Независимая внешняя проверка R08 на Linux / Python 3.13.5 / Selector: 4 PASS. Полный набор на Linux и фактические прогоны на Python 3.9 не выполнялись.
+
 ## Блокеры и риски
 
 - D01 проверен на Windows/Python 3.14.6 локальными unit- и TCP-тестами; этап 02 принят после внешнего ревью.
-- D07 окончательная схема на 05; D08 протокол/доступ на 05–06; публичный общий бюджет failover на 04; Windows/POSIX shutdown CLI на 06.
-- R01–R09 обязательны; см. ARCHITECTURE.md. Python 3.9–3.13, Linux/macOS, стиль, обычные дистрибутивы и документация не проверены.
+- D07 окончательная схема на 05; D08 протокол/доступ на 05–06; Windows/POSIX shutdown CLI на 06. Общий бюджет failover закреплен как внутренний (D06); ограничение смешанных ошибок на Python 3.9–3.11 описано в `ARCHITECTURE.md`.
+- R01–R09 обязательны; см. ARCHITECTURE.md. Полная матрица Python 3.9–3.14 и ОС, Black/flake8, обычные дистрибутивы и документация еще не проверены.
+- Исправление R08 подтверждено локально на Windows Selector и Proactor и внешними экспериментами на Linux Selector. Проверка на Python 3.9 пока только статическая.
 - Перед подготовкой архитектурного коммита проверены ветка `feature/telnet-proxy` и HEAD baseline: diff отслеживаемых файлов и diff индекса были пусты. Пять проектных Markdown-файлов и прежние тестовые артефакты не отслеживались. Исходники и API не изменялись.
 
 ## Следующее действие
 
-Дождаться отдельного разрешения на начало этапа 03.
+Дождаться отдельного разрешения на начало этапа 05.
 
 ## Краткий журнал этапов
 
@@ -156,8 +203,8 @@ Black, flake8, Sphinx отсутствуют; tox -e black изменяет фа
 | 00 | Успешно завершен 2026-12-10; D00 согласовано | `07a3b3ea0ea35fe515c126fd6654abab7ece8efd`; tox `py314`: 1593 passed, 94 skipped, код `0` |
 | 01 | Завершен и утвержден пользователем 2026-12-10; 01.1–01.9 завершены, исправления 01.9.1 выполнены | T01–T19: 3 × 19 PASS; архитектурный коммит разрешен |
 | 02 | Завершен и принят после внешнего ревью | 75 passed в обычном режиме и под `-O`; штатный набор 1668 passed / 94 skipped |
-| 03 | Ожидает | — |
-| 04 | Ожидает | — |
+| 03 | Завершен и принят после внешнего ревью | R08: Windows Selector/Proactor — 6 passed, внешний Linux Selector — 4 PASS; полный набор 1717 passed / 94 skipped |
+| 04 | Завершен и принят после внешнего ревью | D06 уточнен; 124 passed в обычном режиме и под `-O` |
 | 05 | Ожидает | — |
 | 06 | Ожидает | — |
 | 07 | Ожидает | — |
