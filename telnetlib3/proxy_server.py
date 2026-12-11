@@ -1,13 +1,14 @@
 """Listen for and manage independent Telnet relay sessions."""
 
 import asyncio
+import json
 import logging
 import math
 import os
 import random
 import socket
 from enum import Enum, auto
-from typing import Dict, Literal, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Dict, Literal, Optional, Sequence, Set, Tuple, cast
 
 from .proxy import TCPAddress, TelnetProxy, Upstream, _ABORT_GRACE, _RelayEvent, _RelayProtocol
 
@@ -38,6 +39,55 @@ def _validate_timeout(value: float) -> None:
     raise ValueError("Timeouts must be finite, positive numbers")
 
 
+async def _bind_tcp_listeners(host: str, port: int, backlog: int) -> Tuple[socket.socket, ...]:
+    loop = asyncio.get_running_loop()
+    addresses = await loop.getaddrinfo(
+        host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+    )
+    listeners = []
+    try:
+        for family, socktype, proto, _, address in dict.fromkeys(addresses):
+            listener = socket.socket(family, socktype, proto)
+            listeners.append(listener)
+            if os.name == "posix":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            listener.setblocking(False)
+            listener.bind(address)
+            listener.listen(backlog)
+        if not listeners:
+            raise OSError("No TCP addresses available for proxy listener")
+        return tuple(listeners)
+    except BaseException:
+        for listener in listeners:
+            listener.close()
+        raise
+
+
+def _stop_tcp_accept(
+    listener: socket.socket, task: asyncio.Task[None], accepting: Set[socket.socket]
+) -> None:
+    if listener not in accepting:
+        listener.close()
+        return
+
+    def cancel_accept() -> None:
+        if listener in accepting:
+            task.cancel()
+        listener.close()
+
+    loop = asyncio.get_running_loop()
+    try:
+        loop.remove_reader(listener.fileno())
+    except NotImplementedError:
+        # Proactor dispatches completed IOCP accepts before due timers.
+        loop.call_later(0, cancel_accept)
+    else:
+        # The reader is disabled; let an already queued result reach its owner.
+        loop.call_soon(cancel_accept)
+
+
 class ProxyServer:
     """Manage a TCP listener and one independent relay session per admitted client."""
 
@@ -53,6 +103,7 @@ class ProxyServer:
         connect_timeout: float = 10.0,
         close_timeout: float = 5.0,
         half_close_timeout: float = 30.0,
+        stats_interval: Optional[float] = None,
     ) -> None:
         """Validate configuration without opening sockets or binding to an event loop."""
         self._upstreams = tuple(upstreams)
@@ -80,6 +131,8 @@ class ProxyServer:
             raise ValueError("max_sessions must be a positive integer")
         for timeout in (connect_timeout, close_timeout, half_close_timeout):
             _validate_timeout(timeout)
+        if stats_interval is not None:
+            _validate_timeout(stats_interval)
 
         self._host, self._port = host, port
         self._load_balance = load_balance
@@ -87,6 +140,15 @@ class ProxyServer:
         self._connect_timeout = connect_timeout
         self._close_timeout = close_timeout
         self._half_close_timeout = half_close_timeout
+        self._stats_interval = stats_interval
+        self._stats_timer: Optional[asyncio.TimerHandle] = None
+        self._completed = 0
+        self._completed_lifetime = 0.0
+        self._completed_bytes = [0, 0]
+        self._completed_setup_errors = 0
+        self._attempt_counts = dict.fromkeys(("succeeded", "failed", "cancelled"), 0)
+        self._attempt_latency = dict.fromkeys(self._attempt_counts, 0.0)
+        self._rejected = {"limit": 0, "not_serving": 0}
         self._next_session_id = 1
         self._next_upstream = 0
         self._state = _ServerState.NEW
@@ -160,31 +222,11 @@ class ProxyServer:
             raise
         self._state = _ServerState.SERVING
         self._started.set_result(True)
+        if self._stats_interval is not None:
+            self._stats_timer = loop.call_later(self._stats_interval, self._log_stats)
 
     async def _bind_listeners(self) -> Tuple[socket.socket, ...]:
-        loop = asyncio.get_running_loop()
-        addresses = await loop.getaddrinfo(
-            self._host, self._port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-        )
-        listeners = []
-        try:
-            for family, socktype, proto, _, address in dict.fromkeys(addresses):
-                listener = socket.socket(family, socktype, proto)
-                listeners.append(listener)
-                if os.name == "posix":
-                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
-                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                listener.setblocking(False)
-                listener.bind(address)
-                listener.listen(100)
-            if not listeners:
-                raise OSError("No TCP addresses available for proxy listener")
-            return tuple(listeners)
-        except BaseException:
-            for listener in listeners:
-                listener.close()
-            raise
+        return await _bind_tcp_listeners(self._host, self._port, 100)
 
     async def _accept_clients(self, listener: socket.socket) -> None:
         # Publish the task before it can accept a socket.
@@ -197,6 +239,7 @@ class ProxyServer:
             finally:
                 self._accepting.discard(listener)
             if self._state is not _ServerState.SERVING:
+                self._rejected["not_serving"] += 1
                 conn.close()
                 return
             await self._attach_client(conn)
@@ -253,6 +296,63 @@ class ProxyServer:
         self._check_loop()
         return tuple(self._sessions.values())
 
+    def get_stats(self) -> Dict[str, Any]:
+        """Return a detached, JSON-compatible snapshot in the server's event loop."""
+        self._check_loop()
+        now = self._loop.time() if self._loop is not None else 0.0
+        sent, received = self._completed_bytes
+        completed = self._completed
+        lifetime = self._completed_lifetime
+        setup_errors = self._completed_setup_errors
+        live = []
+        for session in self._sessions.values():
+            to_upstream, to_client = session._bytes_forwarded
+            sent += to_upstream
+            received += to_client
+            setup_errors += session._setup_failed
+            closed = session._closed_at
+            if closed is not None:
+                # The close notification may not yet have moved this session to the totals.
+                completed += 1
+                lifetime += closed - session._admitted_at
+            else:
+                live.append(
+                    {
+                        "id": session.session_id,
+                        "lifetime_seconds": now - session._admitted_at,
+                        "bytes": {
+                            "client_to_upstream": to_upstream,
+                            "upstream_to_client": to_client,
+                        },
+                    }
+                )
+        connect = {
+            outcome: {"count": count, "latency_seconds_total": self._attempt_latency[outcome]}
+            for outcome, count in self._attempt_counts.items()
+        }
+        return {
+            "bytes": {"client_to_upstream": sent, "upstream_to_client": received},
+            "sessions": {
+                "active": len(live),
+                "completed": completed,
+                "completed_lifetime_seconds_total": lifetime,
+                "live": live,
+            },
+            "connect": {**connect, "setup_failed_after_connect": setup_errors},
+            "rejected": self._rejected.copy(),
+        }
+
+    def _record_attempt(self, outcome: str, latency: float) -> None:
+        self._attempt_counts[outcome] += 1
+        self._attempt_latency[outcome] += latency
+
+    def _log_stats(self) -> None:
+        if self._state is _ServerState.SERVING and self._stats_interval is not None:
+            if logger.isEnabledFor(logging.INFO):
+                logger.info("Proxy statistics: %s", json.dumps(self.get_stats(), allow_nan=False))
+            loop = asyncio.get_running_loop()
+            self._stats_timer = loop.call_later(self._stats_interval, self._log_stats)
+
     def close_session(self, session_id: str) -> bool:
         """Request closure of a known session and return whether it was found."""
         self._check_loop()
@@ -277,6 +377,8 @@ class ProxyServer:
         ):
             self._reservations.add(protocol)
             return True
+        reason = "limit" if self._state is _ServerState.SERVING else "not_serving"
+        self._rejected[reason] += 1
         self._close_pending(protocol.transport)
         return False
 
@@ -290,6 +392,8 @@ class ProxyServer:
 
     def _admit(self, protocol: _RelayProtocol) -> None:
         if self._state is not _ServerState.SERVING or protocol not in self._reservations:
+            if protocol in self._reservations:
+                self._rejected["not_serving"] += 1
             self._close_pending(protocol.transport)
             return
         session_id = str(self._next_session_id)
@@ -301,6 +405,7 @@ class ProxyServer:
                 connect_timeout=self._connect_timeout,
                 close_timeout=self._close_timeout,
                 half_close_timeout=self._half_close_timeout,
+                on_attempt=self._record_attempt,
             )
         except Exception as exc:
             logger.warning("Cannot initialize proxy session (%s)", type(exc).__name__)
@@ -334,6 +439,14 @@ class ProxyServer:
         self._resource_finished()
 
     def _session_closed(self, session: TelnetProxy) -> None:
+        closed = session._closed_at
+        if closed is None:
+            raise RuntimeError("Proxy session closure was not confirmed")
+        self._completed += 1
+        self._completed_lifetime += closed - session._admitted_at
+        self._completed_bytes[0] += session._bytes_forwarded[0]
+        self._completed_bytes[1] += session._bytes_forwarded[1]
+        self._completed_setup_errors += session._setup_failed
         del self._sessions[session.session_id]
         self._resource_finished()
 
@@ -347,6 +460,9 @@ class ProxyServer:
             return
 
         self._state = _ServerState.CLOSING
+        if self._stats_timer is not None:
+            self._stats_timer.cancel()
+            self._stats_timer = None
         deadline = loop.time() + self._close_timeout
         if not self._started.done():
             self._started.set_result(False)
@@ -368,25 +484,9 @@ class ProxyServer:
             raise asyncio.TimeoutError("Proxy server shutdown was not confirmed")
 
     def _stop_accepting(self) -> None:
-        loop = asyncio.get_running_loop()
-        for listener in self._accept_tasks:
-            if listener not in self._accepting:
-                # The worker may be transferring an accepted socket. Do not cancel it.
-                listener.close()
-                continue
-            try:
-                loop.remove_reader(listener.fileno())
-            except NotImplementedError:
-                # Proactor dispatches completed IOCP accepts before due timers.
-                loop.call_later(0, self._cancel_accept, listener)
-            else:
-                # The reader is disabled; let an already queued result reach its owner.
-                loop.call_soon(self._cancel_accept, listener)
-
-    def _cancel_accept(self, listener: socket.socket) -> None:
-        if listener in self._accepting:
-            self._accept_tasks[listener].cancel()
-        listener.close()
+        for listener, task in self._accept_tasks.items():
+            # A worker transferring a socket is not cancelled.
+            _stop_tcp_accept(listener, task, self._accepting)
 
     def _close_pending(self, transport: Optional[asyncio.Transport]) -> None:
         if transport is None:

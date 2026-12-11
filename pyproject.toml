@@ -61,6 +61,7 @@ extras = [
 ]
 
 [project.scripts]
+telnetlib3-proxy = "telnetlib3.proxy_cli:main"
 telnetlib3-server = "telnetlib3.server:main"
 telnetlib3-client = "telnetlib3.client:main"
 telnetlib3-fingerprint-server = "telnetlib3.fingerprinting:fingerprint_server_main"

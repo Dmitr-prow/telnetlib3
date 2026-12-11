@@ -261,6 +261,7 @@ class TelnetProxy:
         connect_timeout: float,
         half_close_timeout: float,
         close_timeout: float,
+        on_attempt: Optional[Callable[[str, float], None]] = None,
     ) -> None:
         """Initialize session state without starting network I/O."""
         self._loop = asyncio.get_running_loop()
@@ -272,6 +273,12 @@ class TelnetProxy:
         self._connect_timeout = connect_timeout
         self._half_close_timeout = half_close_timeout
         self._close_timeout = close_timeout
+        self._on_attempt = on_attempt
+        self._attempt_started_at: Optional[float] = None
+        self._admitted_at = self._loop.time()
+        self._closed_at: Optional[float] = None
+        self._setup_failed = False
+        self._tcp_connected = False
         self._state = _SessionState.CONNECTING
         self._closing_at: Optional[float] = None
         self._close_error: Optional[Exception] = None
@@ -306,6 +313,7 @@ class TelnetProxy:
         connect_timeout: float = 10.0,
         half_close_timeout: float = 30.0,
         close_timeout: float = 5.0,
+        on_attempt: Optional[Callable[[str, float], None]] = None,
     ) -> "TelnetProxy":
         """Take ownership from the accepting code, which owns failures before transfer."""
         loop = asyncio.get_running_loop()
@@ -334,6 +342,7 @@ class TelnetProxy:
             connect_timeout=connect_timeout,
             half_close_timeout=half_close_timeout,
             close_timeout=close_timeout,
+            on_attempt=on_attempt,
         )
         client._transfer_owner(session._register_upstream, session._on_event)
         session._observe_fin(client)
@@ -537,6 +546,8 @@ class TelnetProxy:
         self._factory_called = True
         self._check_deadlines()
         if not self.is_closing() and not self._attempt_timed_out():
+            self._tcp_connected = True
+            self._record_attempt("succeeded")
             self._connect_deadline = None
             self._connect_budget_deadline = None
             self._schedule_deadline()
@@ -546,9 +557,17 @@ class TelnetProxy:
         if not self._check_deadlines() or self._attempt_timed_out():
             return
         options = {"all_errors": True} if all_errors else {}
-        transport, side = await self._loop.create_connection(
-            self._protocol_factory, *address, **options
-        )
+        self._attempt_started_at = self._loop.time()
+        try:
+            transport, side = await self._loop.create_connection(
+                self._protocol_factory, *address, **options
+            )
+        except asyncio.CancelledError:
+            self._record_attempt("cancelled")
+            raise
+        except BaseException:
+            self._record_attempt("failed")
+            raise
         # Track the returned resource even if a loop violates the expected handoff.
         registered = transport in self._transports
         self._transports.setdefault(transport, False)
@@ -559,6 +578,7 @@ class TelnetProxy:
             or side is not self._upstream_protocol
             or transport is not side.transport
         ):
+            self._record_attempt("failed")
             raise RuntimeError("Dial returned a different transport or protocol")
 
     def _register_upstream(self, side: _RelayProtocol) -> bool:
@@ -584,7 +604,7 @@ class TelnetProxy:
             self._begin_close(side.init_error)
         elif event is _RelayEvent.LOST:
             if side is self._client or not self._attempt_timed_out():
-                self._begin_close(side.loss)
+                self._begin_close(side.loss, client_lost=side is self._client)
             # The transport may release the socket after returning from connection_lost().
             self._loop.call_soon(self._confirm_transport_closed, side.transport)
         # READY is consumed through the shielded readiness future.
@@ -618,19 +638,34 @@ class TelnetProxy:
             return False
         now = self._loop.time()
         if self._half_close_deadline is not None and now >= self._half_close_deadline:
-            self._begin_close(asyncio.TimeoutError("Relay half-close deadline expired"))
+            self._begin_close(
+                asyncio.TimeoutError("Relay half-close deadline expired"), timed_out=True
+            )
         elif self._connect_budget_deadline is not None and now >= self._connect_budget_deadline:
-            self._begin_close(asyncio.TimeoutError("Upstream connection budget expired"))
+            self._begin_close(
+                asyncio.TimeoutError("Upstream connection budget expired"), timed_out=True
+            )
         elif self._connect_deadline is not None and now >= self._connect_deadline:
             if self._can_try_next and self._attempt_expired is not None:
+                self._record_attempt("failed")
                 self._connect_deadline = None
                 self._attempt_expired.set_result(None)
             else:
-                self._begin_close(asyncio.TimeoutError("Upstream connection timed out"))
+                self._begin_close(
+                    asyncio.TimeoutError("Upstream connection timed out"), timed_out=True
+                )
         return not self.is_closing()
 
     def _attempt_timed_out(self) -> bool:
         return self._attempt_expired is not None and self._attempt_expired.done()
+
+    def _record_attempt(self, outcome: str) -> None:
+        started = self._attempt_started_at
+        if started is None:
+            return
+        self._attempt_started_at = None
+        if self._on_attempt is not None:
+            self._on_attempt(outcome, self._loop.time() - started)
 
     def _cancel_dial(self) -> None:
         task = self._connect_task
@@ -643,9 +678,23 @@ class TelnetProxy:
             self._connect_cancel_requested = True
             task.cancel()
 
-    def _begin_close(self, error: Optional[Exception] = None) -> None:
+    def _begin_close(
+        self,
+        error: Optional[Exception] = None,
+        *,
+        timed_out: bool = False,
+        client_lost: bool = False,
+    ) -> None:
         if self.is_closing():
             return
+        self._record_attempt("failed" if timed_out else "cancelled")
+        self._setup_failed = (
+            self._tcp_connected
+            and self._state is _SessionState.CONNECTING
+            and error is not None
+            and not timed_out
+            and not client_lost
+        )
         self._closing_at = self._loop.time()
         self._close_error = error
         self._state = _SessionState.CLOSING
@@ -747,6 +796,7 @@ class TelnetProxy:
         if not all(self._transports.values()):
             return False
         self._state = _SessionState.CLOSED
+        self._closed_at = self._loop.time()
         self._closed.set_result(None)
         if not self._close_within_budget.done():
             self._close_within_budget.set_result(True)

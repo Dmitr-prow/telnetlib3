@@ -3,6 +3,7 @@
 import os
 import sys
 import errno
+import json
 import builtins
 import asyncio
 import logging
@@ -1925,6 +1926,7 @@ def test_proxy_server_shutdown_before_accepted_socket_factory(monkeypatch, backe
                 assert not errors
                 assert not server._pending and not server.get_sessions()
                 assert server._state.name == "CLOSED"
+                assert server.get_stats()["rejected"] == {"limit": 0, "not_serving": 1}
                 assert server._start_task.done() and server._cleanup_task.done()
                 assert not (asyncio.all_tasks() - {asyncio.current_task()})
         finally:
@@ -2020,3 +2022,143 @@ async def test_proxy_server_closes_raw_socket_when_transport_creation_fails(monk
             assert len(accepted) == 1 and accepted[0].fileno() == -1
             assert not server._pending and server.get_sessions() == ()
             assert server.is_serving()
+
+
+async def test_stats_snapshot_counts_sessions_once_and_keeps_confirmed_lifetime(monkeypatch):
+    observed = []
+    async with running_proxy() as server:
+        closed = server._session_closed
+
+        def delayed_callback(session):
+            observed.append(session)
+
+        async def dial(factory, host, port):
+            await asyncio.get_running_loop().create_future()
+
+        monkeypatch.setattr(server, "_session_closed", delayed_callback)
+        monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+        client = SessionTransport(("127.0.0.1", 40100))
+        client.attach(server._make_client())
+        (session,) = server.get_sessions()
+        # Existing relay tests exercise the byte accounting itself.
+        session._bytes_forwarded[:] = [19, 41]
+        try:
+            snapshot = server.get_stats()
+            assert snapshot["sessions"]["active"] == 1
+            assert snapshot["bytes"] == {"client_to_upstream": 19, "upstream_to_client": 41}
+            live = snapshot["sessions"]["live"]
+            assert live[0]["id"] == session.session_id and live[0]["lifetime_seconds"] >= 0
+            live[0]["bytes"]["client_to_upstream"] = 0
+            snapshot["rejected"]["limit"] = 99
+            snapshot["connect"]["succeeded"]["count"] = 99
+            assert server.get_stats()["sessions"]["live"][0]["bytes"]["client_to_upstream"] == 19
+            assert server.get_stats()["rejected"]["limit"] == 0
+            assert server.get_stats()["connect"]["succeeded"]["count"] == 0
+
+            session.close()
+            await bounded(session.wait_closed())
+            await next_turn()
+            assert observed == [session] and server.get_sessions() == (session,)
+            before_fold = server.get_stats()
+            assert all(
+                before_fold["connect"][outcome]["count"] == 0
+                for outcome in ("succeeded", "failed", "cancelled")
+            )
+            assert before_fold["sessions"] == {
+                "active": 0, "completed": 1, "live": [],
+                "completed_lifetime_seconds_total": session._closed_at - session._admitted_at,
+            }
+            assert json.loads(json.dumps(before_fold, allow_nan=False)) == before_fold
+            closed(observed.pop())
+            assert server.get_stats() == before_fold
+        finally:
+            session.close()
+            await bounded(session.wait_closed())
+            await next_turn()
+            for finished in observed:
+                closed(finished)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+async def test_stats_records_timeout_or_cancel_once_before_late_dial(monkeypatch, outcome):
+    began = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+    upstream = SessionTransport(("127.0.0.1", 23))
+
+    async def dial(factory, host, port):
+        began.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+        upstream.attach(factory())
+        return upstream, upstream.side
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+    timeout = 0.1 if outcome == "failed" else 10.0
+    async with running_proxy(_PRIMARY[:1], connect_timeout=timeout) as server:
+        client = SessionTransport(("127.0.0.1", 40100))
+        client.attach(server._make_client())
+        (session,) = server.get_sessions()
+        try:
+            await bounded(began.wait())
+            if outcome == "cancelled":
+                assert server.close_session(session.session_id)
+            await bounded(cancelled.wait())
+            recorded = server.get_stats()["connect"]
+            assert recorded[outcome]["count"] == 1
+            assert recorded[outcome]["latency_seconds_total"] > 0
+            assert recorded["succeeded"]["count"] == 0
+        finally:
+            release.set()
+        await bounded(session.wait_closed())
+        assert server.get_stats()["connect"] == recorded
+        assert upstream.side.lost and upstream.close_calls == 1
+
+
+async def test_stats_failover_and_setup_error_are_distinct(monkeypatch):
+    upstream = SessionTransport(None)
+    attempts = []
+
+    async def dial(factory, host, port):
+        attempts.append((host, port))
+        if (host, port) == _PRIMARY[0]:
+            raise OSError(errno.ECONNREFUSED, "dial refused")
+        upstream.attach(factory())
+        return upstream, upstream.side
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
+    async with running_proxy() as server:
+        client = SessionTransport(("127.0.0.1", 40100))
+        client.attach(server._make_client())
+        (session,) = server.get_sessions()
+        await bounded(session.wait_closed())
+        connect = server.get_stats()["connect"]
+        assert attempts == list(_PRIMARY)
+        assert [connect[key]["count"] for key in ("failed", "succeeded", "cancelled")] == [1, 1, 0]
+        assert connect["setup_failed_after_connect"] == 1
+
+
+async def test_stats_periodic_logging_disabled_by_default_and_stops(caplog):
+    async with running_proxy() as server:
+        assert server._stats_timer is None
+    with pytest.raises(ValueError):
+        ProxyServer(upstreams=_PRIMARY, stats_interval=0)
+
+    async with running_proxy(stats_interval=0.01) as server:
+        logged = asyncio.Event()
+        log_stats = server._log_stats
+        server._stats_timer.cancel()
+
+        def observe():
+            log_stats()
+            logged.set()
+
+        server._stats_timer = asyncio.get_running_loop().call_later(0.01, observe)
+        await bounded(logged.wait())
+        scheduled = server._stats_timer
+        assert "Proxy statistics:" in caplog.text
+        server.close()
+        assert scheduled.cancelled() and server._stats_timer is None
