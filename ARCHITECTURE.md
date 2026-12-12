@@ -1,6 +1,6 @@
 # Architecture — Telnet Proxy/Relay Server
 
-Статус: этапы 00–06 завершены и приняты. Исправление R08 дополнительно подтверждено на Linux / Python 3.13.5 / Selector (4 PASS). Этапы 05–06 приняты после внешнего ревью: независимый AST Python 3.9 — 5 PASS; `pyproject.toml` и entry point — PASS. Выполненные и оставшиеся проверки — в `PROGRESS.md`. Источник обязательных требований — `SPECIFICATION.md`.
+Статус: этапы 00–08 и локальная часть этапа 09 приняты. Заключительное внешнее ревью 07–09 пройдено без блокирующих замечаний по изменениям и новым страницам API. Полная приемка открыта до платформенной матрицы и D09 на Python 3.9. Исправление R08 ранее подтверждено на Linux / Python 3.13.5 / Selector (4 PASS). Для 05–06 независимый AST Python 3.9 — 5 PASS; `pyproject.toml` и entry point — PASS. Итоговая матрица — в `ROADMAP.md`, прогоны — в `PROGRESS.md`. Источник обязательных требований — `SPECIFICATION.md`.
 
 ## 1. Компоненты (D02, D03, D09)
 
@@ -38,10 +38,10 @@ CLI -> ProxyServer -> TelnetProxy (one per admitted client)
 
 ## 3. Публичный API (D03)
 
-Проект сигнатур, реализуемый по этапам. `TelnetProxy` создается библиотекой; пользователь получает его из реестра. Конструктор сессии и coroutine выполнения внутренние. Нет публичного run(), serve_forever(), дополнительной фабрики, async with или перезапуска экземпляра.
+`TelnetProxy` создается библиотекой; пользователь получает его из реестра. Конструктор сессии и coroutine выполнения внутренние. Нет публичного run(), serve_forever(), дополнительной фабрики, async with или перезапуска экземпляра.
 
 ```python
-from typing import Literal, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Literal, Optional, Sequence, Tuple, Union
 
 Upstream = Tuple[str, int]
 TCPAddress = Union[Tuple[str, int], Tuple[str, int, int, int]]
@@ -63,7 +63,8 @@ class ProxyServer:
                  backup_upstreams: Sequence[Upstream] = (),
                  load_balance: Literal["round_robin", "random"] = "round_robin",
                  max_sessions: int = 100, connect_timeout: float = 10.0,
-                 close_timeout: float = 5.0, half_close_timeout: float = 30.0) -> None: ...
+                 close_timeout: float = 5.0, half_close_timeout: float = 30.0,
+                 stats_interval: Optional[float] = None) -> None: ...
     async def start(self) -> None: ...
     def is_serving(self) -> bool: ...
     @property
@@ -71,10 +72,11 @@ class ProxyServer:
     def close(self) -> None: ...
     async def wait_closed(self) -> None: ...
     def get_sessions(self) -> Tuple[TelnetProxy, ...]: ...
+    def get_stats(self) -> Dict[str, Any]: ...
     def close_session(self, session_id: str) -> bool: ...
 ```
 
-`get_stats()` обязателен на этапе 05; возвращаемый тип и схема пока открыты. Импорты из `telnetlib3.proxy` и `telnetlib3.proxy_server`. ID стабилен и уникален в пределах сервера; адреса — фактические peer-адреса, IPv6 поля сохраняются; upstream None до подключения, успешный адрес сохраняется после закрытия. `addresses` — фактические адреса listener (пустой кортеж вне прослушивания). `get_sessions()` — снимок состава реестра, объекты живые; `close_session()` True для найденной, в том числе закрывающейся, иначе False. Один FIN не означает `is_closing()` всей сессии.
+`get_stats()` возвращает отделенный JSON-совместимый снимок; схема и `stats_interval` описаны в D07 (§7). Импорты из `telnetlib3.proxy` и `telnetlib3.proxy_server`. ID стабилен и уникален в пределах сервера; адреса — фактические peer-адреса, IPv6 поля сохраняются; upstream None до подключения, успешный адрес сохраняется после закрытия. `addresses` — фактические адреса listener (пустой кортеж вне прослушивания). `get_sessions()` — снимок состава реестра, объекты живые; `close_session()` True для найденной, в том числе закрывающейся, иначе False. Один FIN не означает `is_closing()` всей сессии.
 
 Конструктор без сетевого I/O, копирует списки в кортежи. Непустые host и основные upstream; listener port 0..65535, upstream port 1..65535, точные дубликаты адресов отклоняются (без DNS), положительный целый лимит, конечные положительные таймауты; bool не числовая конфигурация. Стратегия строго из двух значений.
 
@@ -119,6 +121,8 @@ Failover допускается только для распознанных о�
 
 Stats listener включается только через `--stats-port`; `--stats-host` по умолчанию `127.0.0.1`. На соединение — один снимок UTF-8 JSON, LF и EOF, без чтения запросов, авторизации или шифрования. Явный bind вне loopback может раскрыть статистику всем, у кого есть сетевой доступ к порту. Снимок не содержит payload, секретов или адресов сессий. Один клиент на слушающий сокет, backlog 8, на запись до 1 с; shutdown отменяет запись и ждет завершения задач. Прием и закрытие поздних сокетов используют тот же механизм R08, что и Telnet listener.
 
+Stats listener повторяет `sock_accept()` с отменяемой паузой 50 мс только при сбросе или обрыве принимаемого соединения: `ECONNRESET`, `ECONNABORTED` и их явных Win32/Winsock эквивалентах (64, 1236, 10053, 10054). При наличии `winerror` используется он. Остальные ошибки сохраняют фатальный путь CLI; пауза выполняется вне незавершенного accept и отменяется при shutdown.
+
 ## 8. CLI, упаковка и документация (уточнения D03/D09, 01.8)
 
 `proxy_cli.py`: argparse, ArgumentDefaultsHelpFormatter, prog=telnetlib3-proxy, main(argv=None), asyncio.run; тонкая оболочка над API, единый источник defaults. `[project.scripts]`: `telnetlib3-proxy = "telnetlib3.proxy_cli:main"`; также `python -m telnetlib3.proxy_cli`. Именованные --host, --port; обязательный повторяемый --upstream HOST:PORT, необязательный повторяемый --backup-upstream; IPv6 в скобках для составного адреса, отдельный --host без скобок; отвергать URL, пустые адреса, неверные порты. --load-balance round-robin/random (перевод в round_robin), --max-sessions, --connect-timeout, --close-timeout, --half-close-timeout: defaults API. --loglevel info, --logfile append или stderr; уровни trace/debug/info/warning/warn/error/critical/fatal без учета регистра. --stats-host/--stats-port/--stats-interval: §7. Общий бюджет failover пока не флаг.
@@ -129,10 +133,7 @@ Hatchling, существующие правила wheel/sdist; проверит
 
 ## 9. Риски и проверки
 
-На этапы 07–09 перенесены два замечания внешнего ревью:
-
-- Проверить обработку временных сетевых ошибок `sock_accept()` статистического listener, чтобы они не вызывали необоснованную остановку Telnet-сессий.
-- Актуализировать сигнатуру `ProxyServer` и описание `get_stats()` в D03 (§3) по реализованному контракту D07 (§7).
+В 07–09 закрыты замечания внешнего ревью: поведение stats accept (§7) и описание `ProxyServer` / `get_stats()` в D03 (§3). Локальная регрессия подтверждает обмен в активной Telnet-сессии после сбоя stats accept, восстановление выдачи статистики, отмену паузы и сохранение фатального пути.
 
 | ID | Обязательная проверка | Этап |
 |---|---|---|

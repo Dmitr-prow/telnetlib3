@@ -41,9 +41,7 @@ def _validate_timeout(value: float) -> None:
 
 async def _bind_tcp_listeners(host: str, port: int, backlog: int) -> Tuple[socket.socket, ...]:
     loop = asyncio.get_running_loop()
-    addresses = await loop.getaddrinfo(
-        host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-    )
+    addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
     listeners = []
     try:
         for family, socktype, proto, _, address in dict.fromkeys(addresses):

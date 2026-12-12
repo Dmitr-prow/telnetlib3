@@ -73,6 +73,13 @@ function of signature ``async def shell(reader, writer)``.  The server also prov
     # or host a program in linemode,
     telnetlib3-server --pty-exec /bin/bc --line-mode
 
+``telnetlib3-proxy`` relays Telnet sessions to one or more upstream servers,
+with load balancing, failover, session limits, and optional statistics::
+
+    telnetlib3-proxy --port 6023 --upstream 127.0.0.1:8023
+
+See the `Guidebook`_ for proxy configuration, shutdown, and statistics.
+
 There are also two fingerprinting CLIs, ``telnetlib3-fingerprint`` and
 ``telnetlib3-fingerprint-server``::
 

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import errno
 import ipaddress
 import json
 import logging
@@ -17,6 +18,10 @@ from .proxy import Upstream
 from .proxy_server import ProxyServer, _bind_tcp_listeners, _stop_tcp_accept, _validate_port
 
 logger = logging.getLogger(__name__)
+_ACCEPT_RETRY_DELAY = 0.05
+_ACCEPT_RETRY_ERRNOS = {errno.ECONNABORTED, errno.ECONNRESET}
+# ERROR_NETNAME_DELETED, ERROR_CONNECTION_ABORTED, WSAECONNABORTED, WSAECONNRESET.
+_ACCEPT_RETRY_WINERRORS = {64, 1236, 10053, 10054}
 _LEVELS = {
     "trace": TRACE,
     "debug": logging.DEBUG,
@@ -34,7 +39,8 @@ _SERVER_OPTIONS = (
     "max_sessions",
     "connect_timeout",
     "close_timeout",
-    "half_close_timeout", "stats_interval",
+    "half_close_timeout",
+    "stats_interval",
 )
 
 
@@ -82,7 +88,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--backup-upstream", action="append", type=_upstream, default=[], help="Backup upstreams"
     )
-    parser.add_argument("--load-balance", choices=("round-robin", "random"), help="Primary ordering")
+    parser.add_argument(
+        "--load-balance", choices=("round-robin", "random"), help="Primary ordering"
+    )
     parser.add_argument("--max-sessions", type=int, help="Maximum concurrent Telnet sessions")
     parser.add_argument("--connect-timeout", type=float, help="Upstream attempt timeout in seconds")
     parser.add_argument("--close-timeout", type=float, help="Shutdown timeout in seconds")
@@ -95,9 +103,13 @@ def _parser() -> argparse.ArgumentParser:
         type=_listen_host,
         help="Statistics address; a non-loopback bind exposes unauthenticated statistics",
     )
-    parser.add_argument("--stats-port", type=int, help="Enable the statistics listener on this port")
     parser.add_argument(
-        "--stats-interval", type=float, help="Log statistics periodically in seconds (off if omitted)"
+        "--stats-port", type=int, help="Enable the statistics listener on this port"
+    )
+    parser.add_argument(
+        "--stats-interval",
+        type=float,
+        help="Log statistics periodically in seconds (off if omitted)",
     )
     return parser
 
@@ -179,11 +191,23 @@ class _StatsListener:
         await asyncio.sleep(0)
         loop = asyncio.get_running_loop()
         while not self._closing:
-            self._accepting.add(listener)
             try:
-                peer, _ = await loop.sock_accept(listener)
-            finally:
-                self._accepting.discard(listener)
+                self._accepting.add(listener)
+                try:
+                    peer, _ = await loop.sock_accept(listener)
+                finally:
+                    self._accepting.discard(listener)
+            except OSError as exc:
+                winerror = getattr(exc, "winerror", None)
+                if winerror is not None:
+                    retry = winerror in _ACCEPT_RETRY_WINERRORS
+                else:
+                    retry = exc.errno in _ACCEPT_RETRY_ERRNOS
+                if not retry:
+                    raise
+                # Retry aborted connections without spinning on a burst of errors.
+                await asyncio.sleep(_ACCEPT_RETRY_DELAY)
+                continue
             with peer:
                 if self._closing:
                     return

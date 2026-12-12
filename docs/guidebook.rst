@@ -21,6 +21,82 @@ downloading the "raw" file link.
    :local:
    :depth: 2
 
+.. _telnet-proxy:
+
+Telnet Proxy
+============
+
+For a local upstream, save this example as ``upstream.py``:
+
+.. code-block:: python
+
+   import asyncio
+
+   import telnetlib3
+   from telnetlib3.server_shell import telnet_server_shell
+
+
+   async def main():
+       server = await telnetlib3.create_server(
+           host="127.0.0.1", port=8023, shell=telnet_server_shell
+       )
+       try:
+           await server.wait_closed()
+       finally:
+           server.close()
+           await server.wait_closed()
+
+
+   asyncio.run(main())
+
+Run each command in its own terminal, then type ``quit`` in the Telnet client
+to end the session::
+
+    python upstream.py
+    telnetlib3-proxy --port 6023 --upstream 127.0.0.1:8023 --stats-port 9023
+    telnetlib3-client 127.0.0.1 6023
+
+The proxy can also be started with ``python -m telnetlib3.proxy_cli``. Use
+``--help`` for the argument list. The proxy listens on ``127.0.0.1:6023`` by
+default; change it with ``--host`` and ``--port``. Repeat ``--upstream`` for
+primary servers and ``--backup-upstream`` for reserves. Use ``[::1]:8023`` for
+an IPv6 upstream, and an unbracketed IPv6 address for ``--host``.
+
+``--load-balance round-robin`` (the default) rotates the primary order for
+each admitted session; ``random`` shuffles it. Backups are tried in the given
+order after the primaries. Each admitted session gets its own upstream
+connection. Failover applies only to recognized connection errors before TCP
+success, including timeouts and selected DNS/network failures. An established
+session never migrates. ``--connect-timeout`` defaults to 10 seconds per
+attempt, including DNS, within a shared 30-second budget. The budget can expire
+before a reserve is tried. On standard Python 3.9–3.11 loops an ambiguous
+combined ``OSError`` without an error code stops failover.
+
+``--max-sessions`` defaults to 100. Connections over the limit are closed
+without queueing; a slot remains occupied until shutdown of the session is
+confirmed. ``--half-close-timeout`` (30 seconds) bounds completion after the
+first observed FIN. ``--close-timeout`` (5 seconds) is the shared shutdown
+budget, followed by up to one additional second to confirm forced cleanup.
+Stop the CLI with Ctrl+C, SIGTERM on POSIX, or Ctrl+Break on Windows. The
+proxy stops admitting clients and closes both listeners and existing sessions.
+Exit statuses are ``0`` for help or normal shutdown, ``2`` for bad arguments,
+and ``1`` for operational failure.
+
+The relay preserves bytes in both directions, including Telnet commands,
+escaped IAC bytes, binary data, and compressed bytes. It does not negotiate
+options, re-escape the wire data, terminate TLS, or preserve TCP packet
+boundaries or out-of-band urgent data.
+
+``--loglevel`` defaults to ``info``; ``--logfile`` appends to a file instead of
+logging to stderr. ``--stats-interval`` enables periodic INFO snapshots in
+seconds; it is off by default. With ``--stats-port`` enabled, a plain TCP
+client can read one UTF-8 JSON snapshot, a newline, and EOF without sending a
+request. ``--stats-host`` defaults to ``127.0.0.1``. There is no authentication
+or encryption: a non-loopback bind exposes statistics to anyone who can reach
+that port. Statistics report bytes queued for local writes, not bytes confirmed
+by the remote application. See :class:`telnetlib3.proxy_server.ProxyServer`
+for a runnable Python example and the snapshot fields.
+
 Asyncio Interface
 =================
 

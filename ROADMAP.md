@@ -1,6 +1,6 @@
 # Roadmap — Telnet Proxy/Relay Server
 
-Статус: этап 01 завершен и утвержден пользователем 2026-12-10; архитектурный коммит разрешен. Этап 02 не начат и ожидает отдельного разрешения. Production-приемка не выполнена. Источник требований: `SPECIFICATION.md`. Текущий статус: `PROGRESS.md`. Архитектурные решения и вопросы: `ARCHITECTURE.md`.
+Статус: этапы 00–08 и локальная часть этапа 09 приняты. Заключительное внешнее ревью 07–09 пройдено. Полная приемка открыта до платформенной матрицы и D09 на Python 3.9. Источник требований: `SPECIFICATION.md`. Прогоны: `PROGRESS.md`. Архитектурные решения: `ARCHITECTURE.md`.
 
 ## Организация работы
 
@@ -21,31 +21,32 @@
 
 ## Матрица приемки
 
-Все пункты изначально не проверены. Отмечать только по фактическим результатам и ссылкам на тесты/команды. Номера этапов — ориентиры, а не номера оригинальных разделов ТЗ.
+Результаты ниже относятся к итоговому рабочему дереву на Windows / Python 3.14.6. `test_*` — тесты из `telnetlib3/tests/test_proxy.py` и `telnetlib3/tests/test_proxy_cli.py`. Команды и результаты — в `PROGRESS.md`. Платформенные пробелы отмечены отдельно.
 
-| ID | Проверяемое требование | Этап | Статус |
+| ID | Проверяемое требование | Этап | Доказательство / статус |
 |---|---|---|---|
-| R1.1 | Входящие и исходящие соединения, двунаправленный relay | 02 | [ ] |
-| R1.2 | IAC без изменения, бинарные данные, экранирование на правильной границе | 01–02, 07 | [ ] |
-| R1.3 | EOF, ошибки, завершение задач и соединений | 02, 07 | [ ] |
-| R2.1 | Несколько upstream и независимые параллельные сессии | 03–04 | [ ] |
-| R2.2 | Балансировка round-robin или random, согласно согласованному API | 04 | [ ] |
-| R2.3 | Failover, недоступные upstream | 04 | [ ] |
-| R2.4 | Лимит одновременных сессий, реестр, принудительное закрытие | 03 | [ ] |
-| R3.1 | Байты по двум направлениям, latency, время жизни | 05 | [ ] |
-| R3.2 | Счетчики успешных и неуспешных подключений | 05 | [ ] |
-| R3.3 | API статистики, периодическое логирование | 05 | [ ] |
-| R4.1 | CLI: адрес/порт, upstream, балансировка, логирование, лимит, таймауты | 06 | [ ] |
-| R4.2 | Статистика на отдельном порту | 06 | [ ] |
-| R5.1 | Новые тесты `telnetlib3/tests/test_proxy.py`, включая полный цикл | 02–07 | [ ] |
-| R5.2 | Все существующие и новые тесты проходят | 07, 09 | [ ] |
-| R6.1 | Docstrings, примеры API, guidebook, README | 08 | [ ] |
-| T1 | asyncio, использование TelnetReader/TelnetWriter, совместимость | 01–02, 09 | [ ] |
-| T2 | Потокобезопасность и конкурентная корректность общих структур | 03, 05, 07 | [ ] |
-| T3 | Система логирования и стиль upstream, type hints | 02–09 | [ ] |
-| A1 | black и flake8 | 09 | [ ] |
-| A2 | Рабочие примеры документации | 08–09 | [ ] |
-| A3 | Python 3.9+ (минимальная версия и актуальные поддерживаемые версии) | 09 | [ ] |
+| R1.1 | Входящие и исходящие соединения, двунаправленный relay | 02 | PASS: `test_real_loopback_dial_and_addresses`, `test_cli_end_to_end_and_external_shutdown` |
+| R1.2 | IAC без изменения, бинарные данные, экранирование на правильной границе | 01–02, 07 | PASS: `test_byte_streams_preserve_wire_data`, `test_real_wire_relay_preserves_tail_and_reply_after_fin` |
+| R1.3 | EOF, ошибки, завершение задач и соединений | 02, 07 | PASS: TCP reset, FIN, зеркальный backpressure и тесты R08 на Selector/Proactor |
+| R2.1 | Несколько upstream и независимые параллельные сессии | 03–04 | PASS: `test_proxy_server_real_failover_and_parallel_wire_sessions` |
+| R2.2 | Балансировка round-robin или random, согласно согласованному API | 04 | PASS: оба режима в `test_proxy_server_candidate_order_and_unavailable_upstreams`, round-robin через CLI |
+| R2.3 | Failover, недоступные upstream | 04 | PASS: `test_failover_classifies_pre_tcp_errors`, `test_never_fails_over_after_tcp_success`, переход на резерв через CLI |
+| R2.4 | Лимит одновременных сессий, реестр, принудительное закрытие | 03 | PASS: `test_proxy_server_slots_held_until_actual_cleanup`, overflow при параллельных TCP-сессиях, `close_session()` в тесте отмены dial |
+| R3.1 | Байты по двум направлениям, latency, время жизни | 05 | PASS: `test_forwarded_bytes_account_for_local_write`, `test_stats_snapshot_counts_sessions_once_and_keeps_confirmed_lifetime`, тест таймаута/отмены dial |
+| R3.2 | Счетчики успешных и неуспешных подключений | 05 | PASS: `test_stats_failover_and_setup_error_are_distinct`, счетчики через TCP в сквозном тесте |
+| R3.3 | API статистики, периодическое логирование | 05 | PASS: отделенный снимок и `test_stats_periodic_logging_disabled_by_default_and_stops` |
+| R4.1 | CLI: адрес/порт, upstream, балансировка, логирование, лимит, таймауты | 06 | PASS: CLI-тесты аргументов, модуль/entry point из wheel, внешний CTRL_BREAK_EVENT; POSIX SIGINT/SIGTERM не запускались |
+| R4.2 | Статистика на отдельном порту | 06 | PASS: JSON/LF/EOF, таймаут записи, bind cleanup, временные и фатальные ошибки accept |
+| R5.1 | Новые тесты `telnetlib3/tests/test_proxy.py`, включая полный цикл | 02–07 | PASS: два целевых файла, 163 passed в каждом режиме |
+| R5.2 | Все существующие и новые тесты проходят | 07, 09 | Локально 1756 passed, 94 skipped; матрица CI открыта |
+| R6.1 | Docstrings, примеры API, guidebook, README | 08 | PASS: публичные методы в двух API-страницах, строгая сборка Sphinx и запуск примеров |
+| T1 | asyncio, использование TelnetReader/TelnetWriter, совместимость | 01–02, 09 | PASS локально: `test_registers_transport_before_constructing_byte_streams`, wire relay и R08; версии — A3 |
+| T2 | Потокобезопасность и конкурентная корректность общих структур | 03, 05, 07 | PASS: `test_proxy_server_close_before_start_and_one_loop`, удержание слота и перенос статистики после cleanup |
+| T3 | Система логирования и стиль upstream, type hints | 02–09 | PASS локально: `test_relay_trace_does_not_format_payload`, CLI logging, ревью сигнатур и A1 |
+| A1 | black и flake8 | 09 | PASS: `black --check telnetlib3/ bin/`, оба набора flake8 по `tox.ini` |
+| A2 | Рабочие примеры документации | 08–09 | PASS: пример API выводит `b'hello'` и 5 байт в каждую сторону; установленный CLI передает баннер и закрывается по CTRL_BREAK_EVENT |
+| A3 | Python 3.9+ (минимальная версия и актуальные поддерживаемые версии) | 09 | Windows 3.14.6 и AST 3.9 — PASS; фактическое исполнение на Windows 3.9–3.13 и Ubuntu 3.9–3.14 не подтверждено |
+| D09 | Обычные wheel/sdist, установка и CLI smoke вне checkout | 09 | PASS на Windows 3.14.6; повтор на Python 3.9 открыт |
 
 ## Режимы работы и лимит Plus
 

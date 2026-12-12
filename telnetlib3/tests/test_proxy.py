@@ -1044,9 +1044,7 @@ async def tcp_relay():
                 await bounded(loop.sock_connect(client, listener.sockets[0].getsockname()))
                 side = await bounded(asyncio.shield(accepted))
                 session = proxy.TelnetProxy._create(
-                    session_id="relay",
-                    client=side,
-                    candidates=(upstream_listener.getsockname(),),
+                    session_id="relay", client=side, candidates=(upstream_listener.getsockname(),)
                 )
                 session._start()
                 upstream, _ = await bounded(loop.sock_accept(upstream_listener))
@@ -1118,9 +1116,7 @@ async def test_real_wire_relay_preserves_tail_and_reply_after_fin(
 
 
 @pytest.mark.parametrize("direction", [0, 1], ids=["client-to-upstream", "upstream-to-client"])
-async def test_real_backpressure_keeps_same_drain_blocked_during_reverse_io(
-    direction, monkeypatch
-):
+async def test_real_backpressure_keeps_same_drain_blocked_during_reverse_io(direction, monkeypatch):
     paused = asyncio.Queue()
     loop = asyncio.get_running_loop()
     pause = _RelayProtocol.pause_writing
@@ -1774,8 +1770,7 @@ async def test_proxy_server_shutdown_keeps_unconfirmed_sessions(monkeypatch):
     monkeypatch.setattr(loop, "create_connection", dial)
     async with running_proxy(close_timeout=0.05, max_sessions=2) as server:
         clients = [
-            SessionTransport(("127.0.0.1", 40100 + index), auto_lost=False)
-            for index in range(2)
+            SessionTransport(("127.0.0.1", 40100 + index), auto_lost=False) for index in range(2)
         ]
         for transport in clients:
             transport.abort = lambda: None
@@ -2065,7 +2060,9 @@ async def test_stats_snapshot_counts_sessions_once_and_keeps_confirmed_lifetime(
                 for outcome in ("succeeded", "failed", "cancelled")
             )
             assert before_fold["sessions"] == {
-                "active": 0, "completed": 1, "live": [],
+                "active": 0,
+                "completed": 1,
+                "live": [],
                 "completed_lifetime_seconds_total": session._closed_at - session._admitted_at,
             }
             assert json.loads(json.dumps(before_fold, allow_nan=False)) == before_fold

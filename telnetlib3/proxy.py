@@ -573,11 +573,7 @@ class TelnetProxy:
         self._transports.setdefault(transport, False)
         if not registered and (self.is_closing() or self._attempt_timed_out()):
             self._close_transport(transport)
-        if (
-            not registered
-            or side is not self._upstream_protocol
-            or transport is not side.transport
-        ):
+        if not registered or side is not self._upstream_protocol or transport is not side.transport:
             self._record_attempt("failed")
             raise RuntimeError("Dial returned a different transport or protocol")
 
