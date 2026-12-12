@@ -1,21 +1,23 @@
 """Command-line entry point for the Telnet relay."""
 
-import argparse
-import asyncio
-import errno
-import ipaddress
-import json
-import logging
+# std imports
 import os
+import sys
+import json
+import errno
 import signal
 import socket
-import sys
+import asyncio
+import logging
+import argparse
+import ipaddress
+from typing import Set, Dict, Iterator, Optional, Sequence
 from contextlib import contextmanager
-from typing import Dict, Iterator, Optional, Sequence, Set
 
-from .accessories import TRACE, _DEFAULT_LOGFMT
+# local
 from .proxy import Upstream
-from .proxy_server import ProxyServer, _bind_tcp_listeners, _stop_tcp_accept, _validate_port
+from .accessories import TRACE, _DEFAULT_LOGFMT
+from .proxy_server import ProxyServer, _validate_port, _stop_tcp_accept, _bind_tcp_listeners
 
 logger = logging.getLogger(__name__)
 _ACCEPT_RETRY_DELAY = 0.05
@@ -143,8 +145,9 @@ def _logging(level: int, filename: Optional[str]) -> Iterator[None]:
 def _shutdown_signals(stop: asyncio.Event) -> Iterator[None]:
     loop = asyncio.get_running_loop()
     signals = [signal.SIGINT, signal.SIGTERM]
-    if os.name == "nt" and hasattr(signal, "SIGBREAK"):
-        signals.append(signal.SIGBREAK)
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if os.name == "nt" and sigbreak is not None:
+        signals.append(sigbreak)
     previous = {}
     try:
         for signum in signals:
@@ -172,6 +175,7 @@ class _StatsListener:
         self._closing = False
 
     async def start(self) -> None:
+        """Bind the statistics sockets and start their accept tasks."""
         listeners = await _bind_tcp_listeners(self._host, self._port, 8)
         loop = asyncio.get_running_loop()
         try:
@@ -222,6 +226,7 @@ class _StatsListener:
                     pass
 
     def close(self) -> None:
+        """Stop accepting and cancel pending statistics writes or retry delays."""
         if self._closing:
             return
         self._closing = True
@@ -231,6 +236,7 @@ class _StatsListener:
             _stop_tcp_accept(listener, task, self._accepting)
 
     async def wait_closed(self, timeout: float) -> None:
+        """Wait for the accept tasks to exit within the shutdown budget."""
         if self._tasks:
             done, pending = await asyncio.wait(self._tasks.values(), timeout=timeout)
             if pending:

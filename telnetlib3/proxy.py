@@ -1,14 +1,16 @@
 """Byte-transparent Telnet relay sessions and their transport protocol."""
 
-import asyncio
-import builtins
+# std imports
 import errno
+import socket
+import asyncio
 import inspect
 import logging
-import socket
+import builtins
 from enum import Enum, auto
-from typing import Any, Callable, Coroutine, Optional, Tuple, Union, cast
+from typing import Any, Tuple, Union, Callable, Optional, Coroutine, cast
 
+# local
 from .stream_reader import TelnetReader
 from .stream_writer import TelnetWriter
 
@@ -63,7 +65,8 @@ class _RelayEvent(Enum):
 
 
 class _RelayProtocol(asyncio.Protocol):
-    """Adapt one TCP transport to the byte-oriented Telnet streams.
+    """
+    Adapt one TCP transport to the byte-oriented Telnet streams.
 
     Owner callbacks must be synchronous, non-blocking, and must not raise.
     ``on_transport`` runs after storing the transport, before constructing
@@ -234,15 +237,15 @@ class _SessionState(Enum):
 
 def _peer_address(transport: asyncio.Transport) -> TCPAddress:
     address = transport.get_extra_info("peername")
-    if (
-        not isinstance(address, tuple)
-        or len(address) not in (2, 4)
-        or not isinstance(address[0], str)
-        or not address[0]
-        or any(type(value) is not int for value in address[1:])
-        or not 1 <= address[1] <= 65535
-        or any(value < 0 for value in address[2:])
-    ):
+    if not isinstance(address, tuple) or len(address) not in (2, 4):
+        raise ValueError("Relay transport has no valid TCP peer address")
+    if not isinstance(address[0], str) or not address[0]:
+        raise ValueError("Relay transport has no valid TCP peer address")
+    # Socket address fields must be plain integers, excluding bool and other subclasses.
+    # pylint: disable-next=unidiomatic-typecheck
+    if any(type(value) is not int for value in address[1:]):
+        raise ValueError("Relay transport has no valid TCP peer address")
+    if not 1 <= address[1] <= 65535 or any(value < 0 for value in address[2:]):
         raise ValueError("Relay transport has no valid TCP peer address")
     return cast(TCPAddress, address)
 
@@ -320,14 +323,12 @@ class TelnetProxy:
         if client.ready.get_loop() is not loop:
             raise RuntimeError("Client transport belongs to a different event loop")
         transport = client.transport
+        if transport is None or client.lost or transport.is_closing():
+            raise RuntimeError("Client relay streams are not ready")
+        if not client.ready.done() or client.ready.cancelled() or not client.ready.result():
+            raise RuntimeError("Client relay streams are not ready")
         if (
-            transport is None
-            or client.lost
-            or transport.is_closing()
-            or not client.ready.done()
-            or client.ready.cancelled()
-            or not client.ready.result()
-            or client.init_error is not None
+            client.init_error is not None
             or client.reader is None
             or client.writer is None
             or not client.writer.server

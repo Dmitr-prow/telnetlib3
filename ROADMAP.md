@@ -1,6 +1,6 @@
 # Roadmap — Telnet Proxy/Relay Server
 
-Статус: этапы 00–08 и локальная часть этапа 09 приняты. Заключительное внешнее ревью 07–09 пройдено. Полная приемка открыта до платформенной матрицы и D09 на Python 3.9. Источник требований: `SPECIFICATION.md`. Прогоны: `PROGRESS.md`. Архитектурные решения: `ARCHITECTURE.md`.
+Статус: этапы 00–08 и локальная часть этапа 09 приняты. CI №1 на `fbd60a0`: 7/12 PASS. Исправления 09.1 приняты после внешнего статического ревью; D09 на Python 3.9.25 пройден. Полная приемка открыта до повторной платформенной матрицы. Источник требований: `SPECIFICATION.md`. Прогоны: `PROGRESS.md`. Архитектурные решения: `ARCHITECTURE.md`.
 
 ## Организация работы
 
@@ -21,7 +21,7 @@
 
 ## Матрица приемки
 
-Результаты ниже относятся к итоговому рабочему дереву на Windows / Python 3.14.6. `test_*` — тесты из `telnetlib3/tests/test_proxy.py` и `telnetlib3/tests/test_proxy_cli.py`. Команды и результаты — в `PROGRESS.md`. Платформенные пробелы отмечены отдельно.
+Локальные результаты ниже получены на Windows / Python 3.14.6, если не указано иначе. `test_*` — тесты из `telnetlib3/tests/test_proxy.py` и `telnetlib3/tests/test_proxy_cli.py`. Доказательства из CI №1 относятся к `fbd60a0`, а локальные перепроверки 09.1 — к исправленному дереву. Команды и результаты — в `PROGRESS.md`.
 
 | ID | Проверяемое требование | Этап | Доказательство / статус |
 |---|---|---|---|
@@ -35,18 +35,18 @@
 | R3.1 | Байты по двум направлениям, latency, время жизни | 05 | PASS: `test_forwarded_bytes_account_for_local_write`, `test_stats_snapshot_counts_sessions_once_and_keeps_confirmed_lifetime`, тест таймаута/отмены dial |
 | R3.2 | Счетчики успешных и неуспешных подключений | 05 | PASS: `test_stats_failover_and_setup_error_are_distinct`, счетчики через TCP в сквозном тесте |
 | R3.3 | API статистики, периодическое логирование | 05 | PASS: отделенный снимок и `test_stats_periodic_logging_disabled_by_default_and_stops` |
-| R4.1 | CLI: адрес/порт, upstream, балансировка, логирование, лимит, таймауты | 06 | PASS: CLI-тесты аргументов, модуль/entry point из wheel, внешний CTRL_BREAK_EVENT; POSIX SIGINT/SIGTERM не запускались |
+| R4.1 | CLI: адрес/порт, upstream, балансировка, логирование, лимит, таймауты | 06 | PASS: CLI-тесты аргументов, модуль/entry point из wheel. CI №1: внешние SIGINT/SIGTERM на Ubuntu и CTRL_BREAK_EVENT на Windows — PASS на 3.9–3.14. |
 | R4.2 | Статистика на отдельном порту | 06 | PASS: JSON/LF/EOF, таймаут записи, bind cleanup, временные и фатальные ошибки accept |
-| R5.1 | Новые тесты `telnetlib3/tests/test_proxy.py`, включая полный цикл | 02–07 | PASS: два целевых файла, 163 passed в каждом режиме |
-| R5.2 | Все существующие и новые тесты проходят | 07, 09 | Локально 1756 passed, 94 skipped; матрица CI открыта |
+| R5.1 | Новые тесты `telnetlib3/tests/test_proxy.py`, включая полный цикл | 02–07 | PASS: два целевых файла, после 09.1 по 164 passed в каждом режиме |
+| R5.2 | Все существующие и новые тесты проходят | 07, 09 | CI №1: 7/12 PASS. Windows 3.9–3.12: четыре падения из-за нулевой latency при отмене; Ubuntu/Windows 3.12: четыре из-за незакрытого echo writer. После исправления: 1757 passed / 94 skipped локально, требуется повтор CI. |
 | R6.1 | Docstrings, примеры API, guidebook, README | 08 | PASS: публичные методы в двух API-страницах, строгая сборка Sphinx и запуск примеров |
 | T1 | asyncio, использование TelnetReader/TelnetWriter, совместимость | 01–02, 09 | PASS локально: `test_registers_transport_before_constructing_byte_streams`, wire relay и R08; версии — A3 |
 | T2 | Потокобезопасность и конкурентная корректность общих структур | 03, 05, 07 | PASS: `test_proxy_server_close_before_start_and_one_loop`, удержание слота и перенос статистики после cleanup |
-| T3 | Система логирования и стиль upstream, type hints | 02–09 | PASS локально: `test_relay_trace_does_not_format_payload`, CLI logging, ревью сигнатур и A1 |
+| T3 | Система логирования и стиль upstream, type hints | 02–09 | PASS локально: `test_relay_trace_does_not_format_payload`, CLI logging, ревью сигнатур и A1. Proxy-модули — pylint 10.00/10; I0021 в `fingerprinting.py` воспроизводится в исходном upstream. |
 | A1 | black и flake8 | 09 | PASS: `black --check telnetlib3/ bin/`, оба набора flake8 по `tox.ini` |
 | A2 | Рабочие примеры документации | 08–09 | PASS: пример API выводит `b'hello'` и 5 байт в каждую сторону; установленный CLI передает баннер и закрывается по CTRL_BREAK_EVENT |
-| A3 | Python 3.9+ (минимальная версия и актуальные поддерживаемые версии) | 09 | Windows 3.14.6 и AST 3.9 — PASS; фактическое исполнение на Windows 3.9–3.13 и Ubuntu 3.9–3.14 не подтверждено |
-| D09 | Обычные wheel/sdist, установка и CLI smoke вне checkout | 09 | PASS на Windows 3.14.6; повтор на Python 3.9 открыт |
+| A3 | Python 3.9+ (минимальная версия и актуальные поддерживаемые версии) | 09 | CI №1: 7/12 PASS. После 09.1 исправленные сценарии — PASS на Windows 3.9.25, 3.12.16 и 3.14.6; повтор всей матрицы открыт. |
+| D09 | Обычные wheel/sdist, установка и CLI smoke вне checkout | 09 | PASS на Windows 3.14.6; повтор из исправленного дерева на 3.9.25 — PASS: архивы, обычный wheel в чистом `venv`, импорты из `site-packages`, CLI 0/2 и `pip check`. |
 
 ## Режимы работы и лимит Plus
 

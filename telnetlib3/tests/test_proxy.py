@@ -1,25 +1,28 @@
 """Tests for the internal byte-transparent relay protocol."""
 
+# std imports
 import os
 import sys
-import errno
 import json
-import builtins
-import asyncio
-import logging
+import zlib
+import errno
 import socket
 import struct
-import zlib
+import asyncio
+import logging
+import builtins
 from contextlib import asynccontextmanager
 
+# 3rd party
 import pytest
 
+# local
 from telnetlib3 import proxy, stream_writer
-from telnetlib3.accessories import TRACE
 from telnetlib3.proxy import _RelayEvent, _RelayProtocol
+from telnetlib3.accessories import TRACE
+from telnetlib3.proxy_server import ProxyServer
 from telnetlib3.stream_reader import TelnetReader
 from telnetlib3.stream_writer import TelnetWriter
-from telnetlib3.proxy_server import ProxyServer
 from telnetlib3.tests.accessories import MockTransport
 
 
@@ -2106,13 +2109,32 @@ async def test_stats_records_timeout_or_cancel_once_before_late_dial(monkeypatch
             await bounded(cancelled.wait())
             recorded = server.get_stats()["connect"]
             assert recorded[outcome]["count"] == 1
-            assert recorded[outcome]["latency_seconds_total"] > 0
+            latency = recorded[outcome]["latency_seconds_total"]
+            if outcome == "failed":
+                assert latency > 0
+            else:
+                # The start and cancellation may share the same monotonic clock tick.
+                assert latency >= 0
             assert recorded["succeeded"]["count"] == 0
         finally:
             release.set()
         await bounded(session.wait_closed())
         assert server.get_stats()["connect"] == recorded
         assert upstream.side.lost and upstream.close_calls == 1
+
+
+async def test_stats_attempt_latency_uses_the_difference_between_clock_readings(
+    make_session, monkeypatch
+):
+    make, _ = make_session
+    outcomes = []
+    session, _ = make(on_attempt=lambda *outcome: outcomes.append(outcome))
+    with monkeypatch.context() as patch:
+        session._attempt_started_at = 17.0
+        patch.setattr(asyncio.get_running_loop(), "time", lambda: 17.25)
+        session._record_attempt("cancelled")
+        session._record_attempt("succeeded")
+    assert outcomes == [("cancelled", 0.25)]
 
 
 async def test_stats_failover_and_setup_error_are_distinct(monkeypatch):

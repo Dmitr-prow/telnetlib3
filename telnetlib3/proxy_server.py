@@ -1,16 +1,18 @@
 """Listen for and manage independent Telnet relay sessions."""
 
-import asyncio
-import json
-import logging
-import math
+# std imports
 import os
+import json
+import math
 import random
 import socket
+import asyncio
+import logging
 from enum import Enum, auto
-from typing import Any, Dict, Literal, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Set, Dict, Tuple, Literal, Optional, Sequence, cast
 
-from .proxy import TCPAddress, TelnetProxy, Upstream, _ABORT_GRACE, _RelayEvent, _RelayProtocol
+# local
+from .proxy import _ABORT_GRACE, Upstream, TCPAddress, TelnetProxy, _RelayEvent, _RelayProtocol
 
 __all__ = ("ProxyServer",)
 
@@ -26,6 +28,8 @@ class _ServerState(Enum):
 
 
 def _validate_port(port: int, minimum: int) -> None:
+    # Accept only plain integers, not bool or other int subclasses.
+    # pylint: disable-next=unidiomatic-typecheck
     if type(port) is not int or not minimum <= port <= 65535:
         raise ValueError(f"Port must be an integer in {minimum}..65535")
 
@@ -125,6 +129,8 @@ class ProxyServer:
             raise ValueError("Duplicate upstream address")
         if load_balance not in ("round_robin", "random"):
             raise ValueError("Unknown load balancing strategy")
+        # As for ports, only a plain integer is valid.
+        # pylint: disable-next=unidiomatic-typecheck
         if type(max_sessions) is not int or max_sessions <= 0:
             raise ValueError("max_sessions must be a positive integer")
         for timeout in (connect_timeout, close_timeout, half_close_timeout):
@@ -151,6 +157,11 @@ class ProxyServer:
         self._next_upstream = 0
         self._state = _ServerState.NEW
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # Allocated on the owning event loop by _bind().
+        self._started: asyncio.Future[bool]
+        self._closed: asyncio.Future[None]
+        self._close_within_budget: asyncio.Future[bool]
+        self._changed: asyncio.Event
         self._start_task: Optional[asyncio.Task[None]] = None
         self._start_error: Optional[BaseException] = None
         self._cleanup_task: Optional[asyncio.Task[None]] = None
@@ -165,9 +176,9 @@ class ProxyServer:
         loop = asyncio.get_running_loop()
         if self._loop is None:
             self._loop = loop
-            self._started: asyncio.Future[bool] = loop.create_future()
-            self._closed: asyncio.Future[None] = loop.create_future()
-            self._close_within_budget: asyncio.Future[bool] = loop.create_future()
+            self._started = loop.create_future()
+            self._closed = loop.create_future()
+            self._close_within_budget = loop.create_future()
             self._changed = asyncio.Event()
         elif self._loop is not loop:
             raise RuntimeError("Proxy server belongs to a different event loop")

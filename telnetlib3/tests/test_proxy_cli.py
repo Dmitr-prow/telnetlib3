@@ -1,18 +1,21 @@
 """CLI, statistics endpoint, and shutdown tests."""
 
-import ast
-import asyncio
-import errno
-import json
-import logging
+# std imports
 import os
+import ast
+import sys
+import json
+import errno
 import signal
 import socket
+import asyncio
+import logging
 import subprocess
-import sys
 
+# 3rd party
 import pytest
 
+# local
 import telnetlib3
 from telnetlib3 import proxy_cli
 from telnetlib3.proxy_server import ProxyServer
@@ -229,12 +232,21 @@ async def test_stats_bind_error_closes_proxy_listener():
 
 @pytest.mark.parametrize("stop_during_retry", [False, True])
 async def test_stats_transient_accept_error_keeps_relay_running(monkeypatch, stop_during_retry):
-    async def echo(reader, writer):
-        while data := await reader.read(1024):
-            writer.write(data)
-            await writer.drain()
+    handlers = []
 
-    upstream = await asyncio.start_server(echo, "127.0.0.1", 0)
+    async def echo(reader, writer):
+        try:
+            while data := await reader.read(1024):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    def start_echo(reader, writer):
+        handlers.append(asyncio.create_task(echo(reader, writer)))
+
+    upstream = await asyncio.start_server(start_echo, "127.0.0.1", 0)
     server = ProxyServer(upstreams=(upstream.sockets[0].getsockname(),), port=0)
     stats = proxy_cli._StatsListener(server, "127.0.0.1", 0)
     loop = asyncio.get_running_loop()
@@ -295,6 +307,7 @@ async def test_stats_transient_accept_error_keeps_relay_running(monkeypatch, sto
             await bounded(writer.wait_closed())
         upstream.close()
         await bounded(upstream.wait_closed())
+        await bounded(asyncio.gather(*handlers))
 
 
 async def test_stats_fatal_accept_error_keeps_cli_failure_path(monkeypatch):
